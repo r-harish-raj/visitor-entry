@@ -119,8 +119,11 @@ class GateViewTests(TestCase):
             self.assertContains(response, "QR Scan")
             self.assertContains(response, "Combined Scan")
             self.assertContains(response, "data-qr-url")
-            self.assertContains(response, "/static/js/scan.js?v=20261212-qr")
+            self.assertContains(response, "/static/js/scan.js?v=20261212-autofocus")
             self.assertContains(response, "camera-video")
+            self.assertContains(response, "Camera report")
+            for row in ("model", "resolution", "autofocus", "modes", "focus", "capture"):
+                self.assertContains(response, f'id="report-{row}"')
             self.assertContains(response, "data-scan-field")
 
     def test_outside_entry_saves_with_form_token(self):

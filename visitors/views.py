@@ -20,7 +20,12 @@ from django.views.decorators.http import require_GET, require_POST
 from .forms import OtherMillVisitorForm, OutsideVisitorForm
 from .models import ScannedDocument, VisitorEntry
 from .services import ocr_engine, qr
-from .services.capture import CaptureValidationError, _read_request, decode_capture
+from .services.capture import (
+    CaptureValidationError,
+    _read_request,
+    check_frame,
+    decode_capture,
+)
 from .services.scan_jobs import get_store
 
 FORM_TOKENS_SESSION_KEY = "entry_form_tokens"
@@ -356,6 +361,19 @@ def ocr_status(request):
 
 @login_required
 @require_POST
+def check_capture(request):
+    """Grade one preview frame in memory. No image is stored and no OCR runs."""
+    try:
+        result = check_frame(request)
+    except CaptureValidationError as exc:
+        return JsonResponse(
+            {"ok": False, "error": str(exc), "code": exc.code}, status=exc.status
+        )
+    return JsonResponse({"ok": True, **result})
+
+
+@login_required
+@require_POST
 def capture_scan(request):
     """Accept a validated webcam still and start the real OCR pipeline."""
     if not (request.content_type or "").lower().startswith(
@@ -373,9 +391,9 @@ def capture_scan(request):
     try:
         capture = decode_capture(request)
     except CaptureValidationError as exc:
-        logger.info("Webcam capture rejected: code=%s", exc.code)
+        logger.info("Webcam capture rejected: code=%s quality=%s", exc.code, exc.quality)
         return JsonResponse(
-            {"ok": False, "error": str(exc), "code": exc.code},
+            {"ok": False, "error": str(exc), "code": exc.code, "quality": exc.quality},
             status=exc.status,
         )
 
@@ -409,6 +427,7 @@ def capture_scan(request):
             warnings=capture.warnings,
             qr_result=qr_result,
             qr_enabled=qr_enabled,
+            document_quad=capture.document_quad,
         )
     except Exception as exc:
         # ScanBusy and ScanUnavailable are both runtime errors with clear text.

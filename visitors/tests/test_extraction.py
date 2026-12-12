@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from django.test import SimpleTestCase
 
-from visitors.services.extraction import extract_identity_fields
+from visitors.services.extraction import extract_identity_fields, parse_date_string
 from visitors.verhoeff import verhoeff_checksum
 
 
@@ -68,6 +68,37 @@ EPIC NO: ABC1234567
         self.assertEqual(fields["date_of_birth"], "")
         self.assertEqual(fields["address"], "")
 
+    def test_split_digits_never_become_a_different_date(self):
+        for text in ("27/1 1/1992", "2 7/11/1992", "2 7 NOV 1992", "1992/1 1/27"):
+            with self.subTest(text=text):
+                self.assertIsNone(parse_date_string(text))
+        for text in ("27/11/1992", "27 / 11 / 1992", "27-11-1992", "4821 27/11/1992", "1992-11-27"):
+            with self.subTest(text=text):
+                self.assertEqual(parse_date_string(text).isoformat(), "1992-11-27")
+        result = extract_identity_fields("GOVERNMENT OF INDIA\nMeena Iyer\nDOB: 27/1 1/1992\nFemale")
+        self.assertEqual(result["fields"]["date_of_birth"], "")
+
     def test_date_of_birth_is_validated_and_normalised(self):
         result = extract_identity_fields("NAME: TEST VISITOR\nDOB: 31/02/1990\n")
         self.assertEqual(result["fields"]["date_of_birth"], "")
+
+    def test_card_edges_and_speckle_are_not_part_of_the_name(self):
+        for printed in ("| Meena Lakshmi Iyer", "Meena Lakshmi Iyer |", "Meena Lakshmi lyer p"):
+            with self.subTest(printed=printed):
+                fields = extract_identity_fields(
+                    f"Aadhaar\n{printed}\nDOB: 27/11/1992\nFemale"
+                )["fields"]
+                self.assertEqual(fields["visitor_name"], "Meena Lakshmi Iyer")
+
+    def test_background_words_are_not_taken_as_a_name(self):
+        fields = extract_identity_fields("NOTICE BOARD\nSAFETY FIRST")["fields"]
+        self.assertEqual(fields["visitor_name"], "")
+
+    def test_virtual_id_is_never_used_as_the_aadhaar_number(self):
+        base = "93456789012"
+        vid_start = base + verhoeff_checksum(base)  # Passes the checksum by itself.
+        grouped = " ".join([vid_start[:4], vid_start[4:8], vid_start[8:], "4321"])
+        for line in (f"VID : {grouped}", grouped):
+            with self.subTest(line=line):
+                fields = extract_identity_fields(f"Aadhaar\n{line}")["fields"]
+                self.assertEqual(fields["id_number"], "")

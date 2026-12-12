@@ -7,6 +7,7 @@
   data-ocr-url="{% url 'ocr_status' %}"
   data-qr-url="{% url 'qr_scan' %}"
   data-capture-url="{% url 'capture_scan' %}"
+  data-check-url="{% url 'check_capture' %}"
   data-job-template="{% url 'scan_status' 'JOBID' %}"
   data-cancel-template="{% url 'cancel_scan' 'JOBID' %}"
 >
@@ -57,7 +58,7 @@
       <video id="camera-video" autoplay playsinline muted></video>
       <canvas id="camera-canvas" hidden></canvas>
       <img id="camera-still" alt="Captured identity document preview" hidden>
-      <div class="camera-guide" aria-hidden="true"></div>
+      <div class="camera-guide" id="camera-guide" aria-hidden="true"></div>
       <div class="camera-qr-box" id="camera-qr-box" aria-hidden="true" hidden></div>
     </div>
     <div class="camera-actions">
@@ -69,11 +70,30 @@
       <button class="btn-refresh" type="button" id="camera-qr-rescan" hidden>Rescan QR</button>
       <button class="btn-cancel" type="button" id="camera-close">Close camera</button>
     </div>
-    <p class="camera-hint" id="camera-hint">
-      Place the identity document flat inside the guide, fill most of the frame, and keep it
-      steady. Wait for Document Ready, and avoid glare and shadows.
+    <p class="camera-hint" id="camera-hint" aria-live="polite">
+      Align the document with the guide and wait for Document Ready.
     </p>
+    <ul class="camera-tips">
+      <li>Lay the ID on a flat surface, parallel to the camera.</li>
+      <li>Keep it still, in good light, without reflections or shadows.</li>
+      <li>Capture only when the text in the preview looks sharp.</li>
+    </ul>
   </div>
+
+  <details class="camera-report" id="camera-report" hidden>
+    <summary>
+      Camera report <span class="ocr-status-chip" id="report-chip">Not checked</span>
+    </summary>
+    <dl>
+      <dt>Camera model</dt><dd id="report-model">—</dd>
+      <dt>Actual resolution</dt><dd id="report-resolution">—</dd>
+      <dt>Autofocus</dt><dd id="report-autofocus">—</dd>
+      <dt>Focus modes</dt><dd id="report-modes">—</dd>
+      <dt>Document focus</dt><dd id="report-focus">—</dd>
+      <dt>Captured photo</dt><dd id="report-capture">—</dd>
+    </dl>
+    <p id="report-note"></p>
+  </details>
 
   <div class="scan-progress" id="scan-progress" aria-live="polite" hidden>
     <div class="progress-rail"><span id="progress-bar"></span></div>

@@ -9,7 +9,7 @@ import copy
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -32,11 +32,22 @@ class OCRUnavailable(RuntimeError):
 
 
 @dataclass
+class OcrLine:
+    words: list[tuple[str, float]]
+    box: tuple[int, int, int, int]  # left, top, right, bottom
+
+    @property
+    def text(self) -> str:
+        return " ".join(word for word, _ in self.words)
+
+
+@dataclass
 class OcrResult:
     text: str
     confidence: float
     psm: int
     variant: str
+    lines: list[OcrLine] = field(default_factory=list)
 
 
 def find_tesseract() -> str | None:
@@ -208,9 +219,11 @@ def detect_orientation(image: Image.Image) -> int:
     return rotation
 
 
-def _image_to_data(image: np.ndarray, psm: int) -> OcrResult:
+def _image_to_data(image: np.ndarray, psm: int, whitelist: str = "") -> OcrResult:
     pil_image = Image.fromarray(image)
     config = f"--oem 3 --psm {psm} -c preserve_interword_spaces=1"
+    if whitelist:
+        config += f" -c tessedit_char_whitelist={whitelist}"
     data = pytesseract.image_to_data(
         pil_image,
         lang=settings.OCR_LANGUAGES,
@@ -220,6 +233,7 @@ def _image_to_data(image: np.ndarray, psm: int) -> OcrResult:
     )
 
     line_words: dict[tuple[int, int, int], list[tuple[int, str, float]]] = {}
+    line_boxes: dict[tuple[int, int, int], list[tuple[int, int, int, int]]] = {}
     confidences: list[tuple[float, int]] = []
     for index, raw_text in enumerate(data.get("text", [])):
         word = (raw_text or "").strip()
@@ -235,15 +249,24 @@ def _image_to_data(image: np.ndarray, psm: int) -> OcrResult:
             int(data["line_num"][index]),
         )
         line_words.setdefault(key, []).append((int(data["word_num"][index]), word, confidence))
+        left, top = int(data["left"][index]), int(data["top"][index])
+        line_boxes.setdefault(key, []).append(
+            (left, top, left + int(data["width"][index]), top + int(data["height"][index]))
+        )
         if confidence >= 0:
             confidences.append((confidence, max(1, len(word))))
 
-    lines: list[str] = []
+    lines: list[OcrLine] = []
     for key in sorted(line_words):
         words = sorted(line_words[key], key=lambda item: item[0])
-        text = " ".join(item[1] for item in words).strip()
-        if text:
-            lines.append(text)
+        boxes = np.asarray(line_boxes[key])
+        lines.append(OcrLine(
+            words=[(item[1], item[2]) for item in words],
+            box=(
+                int(boxes[:, 0].min()), int(boxes[:, 1].min()),
+                int(boxes[:, 2].max()), int(boxes[:, 3].max()),
+            ),
+        ))
 
     total_weight = sum(weight for _, weight in confidences)
     mean_confidence = (
@@ -252,14 +275,15 @@ def _image_to_data(image: np.ndarray, psm: int) -> OcrResult:
         else 0.0
     )
     return OcrResult(
-        text="\n".join(lines),
+        text="\n".join(line.text for line in lines),
         confidence=round(mean_confidence, 2),
         psm=psm,
         variant="",
+        lines=lines,
     )
 
 
-def _score(result: OcrResult) -> float:
+def score(result: OcrResult) -> float:
     upper = result.text.upper()
     keywords = (
         "NAME", "DOB", "DATE OF BIRTH", "ADDRESS", "AADHAAR", "AADHAR",
@@ -270,36 +294,51 @@ def _score(result: OcrResult) -> float:
     return result.confidence * 0.7 + min(len(result.text) / 40.0, 18.0) + bonus * 4.0
 
 
-def run_ocr(variants: dict[str, np.ndarray]) -> OcrResult:
-    """Run Tesseract on multiple preprocessed variants and keep the best read."""
+# Uniform-block mode suits a straightened card; sparse mode recovers text that
+# sits in separate columns and gives an independent second opinion.
+READ_PLAN = (("enhanced", 6), ("gray", 11))
+
+
+def read_document(variants: dict[str, np.ndarray]) -> list[OcrResult]:
+    """Read every planned variant; the best-scoring read comes first."""
     _configure_engine()
-    if not variants:
-        return OcrResult("", 0.0, 6, "")
-
     results: list[OcrResult] = []
-    for name, image in variants.items():
-        try:
-            result = _image_to_data(image, psm=6)
-            result.variant = name
-            results.append(result)
-        except (TesseractError, TesseractNotFoundError, RuntimeError, OSError, ValueError):
+    for name, psm in READ_PLAN:
+        if name not in variants:
             continue
-
-    if not results:
-        raise OCRUnavailable("Tesseract could not read the scanned image.")
-
-    best = max(results, key=_score)
-    # Sparse text mode often recovers labels from ID cards with columns.
-    if sum(1 for keyword in ("NAME", "DOB", "ADDRESS") if keyword in best.text.upper()) < 2:
-        if "enhanced" in variants:
-            preferred = variants["enhanced"]
-        else:
-            preferred = next(iter(variants.values()))
         try:
-            sparse = _image_to_data(preferred, psm=11)
-            sparse.variant = "enhanced-sparse"
-            if _score(sparse) > _score(best):
-                best = sparse
+            result = _image_to_data(variants[name], psm=psm)
         except (TesseractError, TesseractNotFoundError, RuntimeError, OSError, ValueError):
-            pass
-    return best
+            logger.warning("Tesseract pass failed: variant=%s psm=%s", name, psm)
+            continue
+        result.variant = name
+        results.append(result)
+    if not results:
+        raise OCRUnavailable("Tesseract could not read the captured image.")
+    return sorted(results, key=score, reverse=True)
+
+
+def read_line(image: np.ndarray, box: tuple[int, int, int, int], whitelist: str = "") -> OcrResult:
+    """Re-read one text line on its own, enlarged, in single-line mode."""
+    height, width = image.shape[:2]
+    left, top, right, bottom = box
+    margin = max(6, int((bottom - top) * 0.45))
+    crop = image[
+        max(0, top - margin): min(height, bottom + margin),
+        max(0, left - margin): min(width, right + margin),
+    ]
+    if crop.size == 0:
+        return OcrResult("", 0.0, 7, "line")
+    # Tesseract's LSTM model is most accurate near 50 px line height.
+    scale = min(3.0, max(0.5, 52 / max(1, bottom - top)))
+    crop = cv2.resize(
+        crop, None, fx=scale, fy=scale,
+        interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA,
+    )
+    crop = cv2.copyMakeBorder(crop, 12, 12, 12, 12, cv2.BORDER_REPLICATE)
+    try:
+        result = _image_to_data(crop, psm=7, whitelist=whitelist)
+    except (TesseractError, TesseractNotFoundError, RuntimeError, OSError, ValueError):
+        return OcrResult("", 0.0, 7, "line")
+    result.variant = "line"
+    return result

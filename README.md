@@ -22,8 +22,11 @@ barrier or turnstile.
 - Separate entry pages for the two categories, sharing one form implementation.
 - Real **browser webcam** capture through `navigator.mediaDevices.getUserMedia()`.
   No file upload, no simulated scan, and no local hardware bridge.
-- Real **Tesseract OCR** with OpenCV preprocessing: rotation detection, deskew,
-  denoising, contrast enhancement, and multi-variant page segmentation.
+- Live **focus and lighting check** of the document itself. A blurred, dark or
+  missing document is refused with a reason and never reaches OCR.
+- Real **Tesseract OCR** with OpenCV preprocessing: card detection, perspective
+  correction, light denoising and sharpening. Two independent reads are compared,
+  and a value they cannot confirm is left blank.
 - Webcam **QR scan**, OCR scan, and combined scan. Browsers with
   `BarcodeDetector` decode QR codes live; OpenCV provides the still-image QR
   fallback.
@@ -44,7 +47,8 @@ barrier or turnstile.
 ```
 Browser (gate operator)
         |
-        | getUserMedia -> <video> -> canvas capture
+        | getUserMedia -> <video> -> sharpest frame of a short burst
+        | preview frames graded by Django in memory (never stored)
         | HTTP upload (Base64 PNG/JPEG), session + CSRF
         v
 Django application  (millgate)
@@ -146,8 +150,11 @@ The application works without a `.env` file. To override defaults, copy
 | `CAMERA_MAX_IMAGE_BYTES` | `12582912` | Largest accepted webcam upload (12 MB). |
 | `CAMERA_MIN_WIDTH` | `480` | Reject frames narrower than this. |
 | `CAMERA_MIN_HEIGHT` | `360` | Reject frames shorter than this. |
+| `CAMERA_MIN_DOC_WIDTH` | `200` | Reject a card narrower than this many camera pixels. |
+| `CAMERA_BLUR_REJECT` | `12` | Reject a document less sharp than this. |
+| `CAMERA_BLUR_WARN` | `28` | Below this, the preview asks for a focus adjustment. |
 | `TESSERACT_CMD` | auto-detected | Set when Tesseract is not on `PATH`. |
-| `OCR_MIN_CONFIDENCE` | `45` | Below this, the result is marked partial. |
+| `OCR_MIN_CONFIDENCE` | `45` | Values read with less confidence than this are left blank. |
 | `SCAN_IMAGE_RETENTION` | `False` | Keep capture images only if policy requires it. |
 
 ### Generated secrets
@@ -195,10 +202,29 @@ Failed**. **Scan ID** opens the live preview; **Capture ID** freezes the frame;
 **Use this photo** sends it for OCR; **Retake** returns to the live preview.
 
 The browser asks for a 1920×1080 stream when available and caps the uploaded
-frame at 2000 px on the long edge. Very dark, overexposed, too-small or
+frame at 2560 px on the long edge. Very dark, overexposed, too-small or
 unsupported images are rejected with a clear message instead of being sent to
 OCR. The `scanner_service/` WIA bridge and `start_scanner.bat` are legacy and not
 used by this workflow.
+
+### Camera report
+
+Open **Camera report** on the scan station after starting the camera. It shows
+only what the browser, the video frame and the server measured:
+
+| Row | Source |
+| --- | --- |
+| Camera model | Name reported by the camera driver |
+| Actual resolution | Size of the video frames really delivered, and the camera's maximum |
+| Autofocus | The browser's focus controls, and whether continuous autofocus is really on |
+| Focus modes | Every mode the camera reports, or "None reported" |
+| Document focus | Live sharpness and width of the card, never of the background |
+| Captured photo | Verdict, size and sharpness of the last photo taken |
+
+The badge reads **Autofocus**, **Fixed focus** (the driver has other controls but
+none for focus) or **Focus unknown** (the browser reports no camera controls, so
+the app uses the safer fixed-focus distance). The Logitech C270 reports
+**Fixed focus**.
 
 ### QR scan formats
 
@@ -327,36 +353,58 @@ Run the automated suite:
 python manage.py test visitors.tests -v 2
 ```
 
-Current result: **48 tests pass**. Coverage includes:
+Current result: **83 tests pass**. Coverage includes:
 
-- extraction for Aadhaar, PAN and voter ID formats (driving licence and passport
-  formats were additionally smoke-tested);
-- missing-field behaviour (blank, never fabricated);
+- extraction for Aadhaar, PAN and voter ID formats, including the Aadhaar
+  Virtual ID, which must never be taken as the Aadhaar number;
+- missing, uncertain or contradictory readings left blank, never fabricated;
+- a blurred card in front of a sharp background rejected before OCR;
+- card detection, lighting, document size and empty-scene handling;
 - model entry-ID allocation, masking and encryption;
-- form validation for both visitor categories;
-- authentication, dashboard counters, filters and save flows;
-- webcam capture validation (PNG/JPEG, size, darkness, unsupported type) and
-  retired WIA endpoint behaviour;
-- an end-to-end capture → OpenCV → **real Tesseract** run against a generated
+- form validation, authentication, dashboard counters, filters and save flows;
+- an end-to-end capture -> OpenCV -> **real Tesseract** run against a generated
   identity card, for both entry pages.
 
-### Verification status on this machine
+### Testing a new autofocus webcam
 
-- Django checks: no issues.
-- Automated tests: **48 passing**.
-- Real OCR: verified end-to-end with Tesseract 5.4 against a generated
-  Aadhaar-style card; name, Aadhaar number, date of birth, gender and address were
-  extracted correctly.
-- Browser capture path: verified with headless Chrome's fake media device fed by
-  the generated card. The real `getUserMedia` → `<video>` → canvas → upload →
-  Django validation → OpenCV → Tesseract → autofill path completed for both
-  **Outside Visitor** and **Other Mill Visitor**, filling all six fields at 95%
-  confidence. Permission-denied, no-device, disconnect and camera-timeout states
-  were also exercised in the browser.
-- **Physical webcam: not verified here.** This machine has no usable physical
-  camera, so a real optical capture with the gate webcam is unconfirmed. On the
-  gate PC, allow camera access and run one real capture for each visitor type
-  before going live.
+Autofocus support is built from the browser's documented camera controls and has
+not yet been run on an autofocus webcam. Do this test before relying on one. Use
+a specimen card with invented details; the last step creates a real visitor record.
+
+1. Connect the webcam, open an entry page, choose it under **Camera device**, and
+   press **OCR Scan**.
+2. Open **Camera report**. Expect the **Autofocus** badge, "continuous autofocus is
+   on", and 1920 × 1080. If it says "Fixed focus", the camera or its driver offers
+   no focus control and the remaining steps will not improve on the C270.
+3. Hold the card about 20 cm away and fill the guide. **Document focus** should
+   reach "Sharp" with a card at least 400 px wide.
+4. Move the card away, then back. It should return to "Sharp" within a few seconds.
+5. Press **Capture ID**. **Captured photo** must say "Passed".
+6. Press **Use this photo** and compare every filled field with the card. Unread
+   fields must be blank, never wrong.
+7. Repeat steps 3 to 6 ten times, on both entry pages, and note how often each
+   field is right.
+8. Save one entry and check it on the dashboard.
+
+The test passes only when step 6 succeeds with a real camera capture. Sharpness
+and card width of every capture are also written to `instance/millgate.log`.
+
+### Choosing a webcam
+
+Focus is a property of the lens. Software cannot restore text that the lens did
+not resolve, so the webcam decides how much of a card can be read.
+
+| | Fixed focus, 720p (Logitech C270) | Autofocus, 1080p |
+| --- | --- | --- |
+| Focus control | None, in the driver or the browser | Continuous autofocus |
+| Sharpest usable card width | about 300 px | 600 px or more |
+| ID number on a real Aadhaar card | Sometimes read | Expected to read |
+| Name and date of birth (fine print) | **Not read** | Expected to read |
+
+The C270 column was measured on the gate PC with a physical card. The autofocus
+column comes from simulated 1080p frames and has not been tested on hardware.
+**Use a 1080p autofocus webcam or a document camera at the gate.** Until then,
+expect to type the name and date of birth by hand.
 
 ---
 
@@ -367,9 +415,10 @@ Current result: **48 tests pass**. Coverage includes:
 | "Camera Permission Required" | Click the camera or lock icon in the address bar, allow camera access, then press **Check camera**. |
 | "Camera Not Found" | Connect/power on the webcam, check Windows **Cameras** settings, then press **Check camera**. |
 | "Camera Initialization Failed" | Close other apps using the webcam (Teams, Zoom, Camera), reconnect the device, and try again. |
+| "Document Too Blurry" while the background is sharp | The card is closer than the lens can focus. Move it away until it fits the guide. Fixed-focus webcams cannot be corrected in software; see "Choosing a webcam". |
 | Previews but capture is rejected as too dark | Improve lighting; avoid pointing the camera at a bright window or lamp. |
 | "Tesseract OCR is not available" | Install Tesseract, add it to `PATH`, or set `TESSERACT_CMD` in `.env`. |
-| OCR is consistently partial | Fill the frame with the document, keep it flat and straight, reduce glare, and verify manually. |
+| OCR is consistently partial | Fit the document to the guide, keep it flat and straight, reduce glare, and verify manually. |
 | Login page loops or CSRF error | Use `http://127.0.0.1:8000/` (not a different hostname) and check `CSRF_TRUSTED_ORIGINS`. |
 | Identity fields show as unreadable | The `instance/field-encryption.key` does not match the database. Restore the matching key. |
 | Port 8000 already in use | Stop the other process or change the `--listen` port in `start_app.bat`. |

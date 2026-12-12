@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -86,6 +87,53 @@ class RealOcrPipelineTests(SimpleTestCase):
         self.assertEqual(result["fields"]["visitor_name"], "")
         self.assertEqual(result["fields"]["id_number"], "")
         self.assertTrue(result["warnings"])
+
+
+def _read(text: str, confidence: float, variant: str) -> ocr_engine.OcrResult:
+    lines = [
+        ocr_engine.OcrLine([(word, confidence) for word in row.split()], (0, 40 * i, 300, 40 * i + 30))
+        for i, row in enumerate(text.split("\n"))
+    ]
+    return ocr_engine.OcrResult(text, confidence, 6, variant, lines)
+
+
+class CrossCheckTests(SimpleTestCase):
+    """Uncertain readings stay blank; nothing is guessed."""
+
+    variants = {"gray": np.full((400, 600), 255, np.uint8)}
+
+    def _merge(self, *reads, reread=""):
+        with mock.patch.object(
+            ocr_engine, "read_line", return_value=ocr_engine.OcrResult(reread, 90, 7, "line")
+        ):
+            return ocr._merge_reads(list(reads), self.variants)
+
+    def test_failed_aadhaar_checksum_leaves_the_number_blank(self):
+        text = "Aadhaar\nRajesh Kumar\nDOB: 15/08/1985\n9345 6789 0120"
+        merged = self._merge(_read(text, 92, "enhanced"), _read(text, 92, "gray"))
+        self.assertEqual(merged["fields"]["id_number"], "")
+        self.assertIn("checksum", " ".join(merged["warnings"]))
+
+    def test_line_reread_recovers_a_valid_aadhaar_number(self):
+        base = "93456789012"
+        good = base + verhoeff_checksum(base)
+        text = "Aadhaar\nRajesh Kumar\n9345 6789 0120"
+        merged = self._merge(_read(text, 92, "enhanced"), reread=good)
+        self.assertEqual(merged["fields"]["id_number"], good)
+
+    def test_disagreeing_low_confidence_names_are_left_blank(self):
+        merged = self._merge(
+            _read("Aadhaar\nRajosh Kumor\nDOB: 15/08/1985", 40, "enhanced"),
+            _read("Aadhaar\nBajesh Kumaz\nDOB: 15/08/1985", 38, "gray"),
+        )
+        self.assertEqual(merged["fields"]["visitor_name"], "")
+
+    def test_agreeing_reads_are_accepted(self):
+        text = "Aadhaar\nRajesh Kumar\nDOB: 15/08/1985\nMale"
+        merged = self._merge(_read(text, 85, "enhanced"), _read(text, 80, "gray"))
+        self.assertEqual(merged["fields"]["visitor_name"], "Rajesh Kumar")
+        self.assertEqual(merged["fields"]["date_of_birth"], "1985-08-15")
+        self.assertEqual(merged["fields"]["gender"], "MALE")
 
 
 class PreprocessTests(SimpleTestCase):

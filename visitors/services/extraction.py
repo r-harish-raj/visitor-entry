@@ -51,7 +51,8 @@ BLOCK_NAME_WORDS = {
     "ROAD", "STREET", "NAGAR", "DISTRICT", "DIST", "STATE", "S/O", "W/O", "D/O", "C/O",
 }
 
-NAME_LABEL_RE = re.compile(r"^(?:VISITOR\s+|FULL\s+)?NAME\s*[:\-]?\s*(.+)$", re.I)
+# "rn" for "m" is the usual misread of a small printed label.
+NAME_LABEL_RE = re.compile(r"^(?:VISITOR\s+|FULL\s+)?NA(?:M|RN)E\s*[:\-]?\s*(.+)$", re.I)
 ELECTOR_NAME_RE = re.compile(
     r"^(?:ELECTOR'?S?|VOTER'?S?)\s+NAME\s*[:\-]?\s*(.+)$", re.I
 )
@@ -71,13 +72,21 @@ ADDRESS_LABEL_RE = re.compile(
 )
 ADDRESS_FALLBACK_RE = re.compile(r"^(?:S/O|W/O|D/O|C/O)\b", re.I)
 
-DATE_DMY_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[/\-. ]\s*(\d{1,2})\s*[/\-. ]\s*(\d{4})(?!\d)")
-DATE_YMD_RE = re.compile(r"(?<!\d)(\d{4})\s*[/\-. ]\s*(\d{1,2})\s*[/\-. ]\s*(\d{1,2})(?!\d)")
+# OCR may split a number: "27/1 1/1992". A date must not start (or end) at such a
+# fragment, or the rest would be read as a different, valid date (1/1/1992).
+_DATE_START = r"(?<!\d)(?<!\b\d[/\-. ])(?<!\b\d\d[/\-. ])"
+DATE_DMY_RE = re.compile(
+    _DATE_START + r"(\d{1,2})\s*[/\-. ]\s*(\d{1,2})\s*[/\-. ]\s*(\d{4})(?!\d)"
+)
+DATE_YMD_RE = re.compile(
+    r"(?<!\d)(\d{4})\s*[/\-. ]\s*(\d{1,2})\s*[/\-. ]\s*(\d{1,2})(?!\d|[/\-. ]\d{1,2}\b)"
+)
 DATE_TEXT_RE = re.compile(
-    r"(?<!\d)(\d{1,2})\s*[\s\-./]*([A-Z]{3,9})\s*[\s\-./,]*(\d{4})(?!\d)", re.I
+    _DATE_START + r"(\d{1,2})\s*[\s\-./]*([A-Z]{3,9})\s*[\s\-./,]*(\d{4})(?!\d)", re.I
 )
 
 AADHAAR_SPACED_RE = re.compile(r"(?<!\d)([2-9]\d{3})[\s\-]?(\d{4})[\s\-]?(\d{4})(?!\d)")
+VID_RE = re.compile(r"(?<!\d)\d{4}[ \-]?\d{4}[ \-]?\d{4}[ \-]?\d{4}(?!\d)|\bVID\b[^\n]*", re.I)
 PAN_TOKEN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
 VOTER_TOKEN_RE = re.compile(r"\b[A-Z]{3}\d{7}\b")
 PASSPORT_TOKEN_RE = re.compile(r"\b[A-Z]\d{7}\b")
@@ -94,7 +103,9 @@ ID_LABEL_RE = re.compile(
 def normalize_lines(text: str) -> list[str]:
     lines: list[str] = []
     for raw in (text or "").replace("\r", "\n").split("\n"):
-        line = raw.replace("|", "I").replace("¥", "Y").replace("_", " ")
+        # A lone bar at either end is a card edge or photo border, not a letter.
+        line = re.sub(r"^\s*[|\]\[}{!]+\s+|\s+[|\]\[}{!]+\s*$", "", raw)
+        line = line.replace("|", "I").replace("¥", "Y").replace("_", " ")
         line = re.sub(r"[ \t]+", " ", line).strip(" \t:;.,-—")
         if line:
             lines.append(line)
@@ -117,7 +128,7 @@ def detect_document_type(text: str) -> str:
         return DOC_DL
     if "PASSPORT" in upper and ("REPUBLIC OF INDIA" in upper or "INDIAN PASSPORT" in upper):
         return DOC_PASSPORT
-    if AADHAAR_SPACED_RE.search(text or ""):
+    if AADHAAR_SPACED_RE.search(VID_RE.sub(" ", text or "")):
         return DOC_AADHAAR
     if PAN_TOKEN_RE.search(upper):
         return DOC_PAN
@@ -135,6 +146,17 @@ def _clean_name(value: str) -> str:
     value = re.sub(r"\b(?:NAME|NAAM)\b\s*[:\-]?", "", value, flags=re.I).strip()
     value = re.sub(r"[^A-Za-z .'\-]", "", value)
     value = re.sub(r"\s+", " ", value).strip()
+    words = value.split()
+    # A stray lowercase letter beside a name is speckle; initials are capitals.
+    while words and len(words[-1]) == 1 and words[-1].islower():
+        words.pop()
+    while words and len(words[0]) == 1 and words[0].islower():
+        words.pop(0)
+    if any(word[0].isupper() for word in words):
+        # "Iyer" and "lyer" are the same glyphs in sans-serif print. A word in a
+        # capitalised name cannot begin with a lowercase l.
+        words = [re.sub(r"^l(?=[a-z])", "I", word) for word in words]
+    value = " ".join(words)
     if not value:
         return ""
     if value.isupper():
@@ -197,6 +219,13 @@ def extract_name(lines: list[str], doc_type: str) -> str:
                 if value and _is_name_value(value, min_words=1):
                     return value
 
+    # Without any sign of an identity document, two capitalised words are more
+    # likely a poster or a notice in the background than somebody's name.
+    if doc_type == DOC_OTHER and not any(
+        DOB_LABEL_RE.search(line) or parse_date_string(line) for line in lines
+    ):
+        return ""
+
     # Unlabelled names (Aadhaar front, PAN, older voter cards).
     candidates: list[tuple[float, int, str]] = []
     for index, line in enumerate(lines):
@@ -233,6 +262,8 @@ def extract_name(lines: list[str], doc_type: str) -> str:
 
 def _unmask_aadhaar_candidates(text: str) -> list[str]:
     candidates: list[str] = []
+    # The 16-digit Virtual ID printed below the number must never supply one.
+    text = VID_RE.sub(" ", text or "")
     for match in AADHAAR_SPACED_RE.finditer(text or ""):
         digits = "".join(match.groups())
         candidates.append(digits)
@@ -303,6 +334,10 @@ def extract_id_number(
         if match:
             return match.group(0), DOC_PASSPORT, warnings
 
+    if doc_type == DOC_AADHAAR:
+        # Anything but a full 12-digit number here is a VID or a partial read.
+        return "", DOC_AADHAAR, warnings
+
     # Label-driven fallback for less common documents.
     for line in lines:
         match = ID_LABEL_RE.search(line)
@@ -338,7 +373,9 @@ def parse_date_string(value: str) -> date | None:
     value = (value or "").strip()
     match = DATE_YMD_RE.search(value)
     if match:
-        return _parse_date_parts(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        parsed = _parse_date_parts(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        if parsed:
+            return parsed
     match = DATE_DMY_RE.search(value)
     if match:
         first, second, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
@@ -379,9 +416,7 @@ def extract_date_of_birth(text: str, lines: list[str]) -> tuple[date | None, lis
 
     # Fallback: choose the earliest plausible date, ignoring issue/expiry dates.
     dates: list[date] = []
-    for match in re.finditer(
-        r"(?<!\d)\d{1,2}\s*[/\-. ]\s*\d{1,2}\s*[/\-. ]\s*\d{4}(?!\d)", text or ""
-    ):
+    for match in DATE_DMY_RE.finditer(text or ""):
         context = (text or "")[max(0, match.start() - 30): match.start()].upper()
         if any(word in context for word in ("ISSUE", "EXPIRY", "VALID", "VALID UPTO")):
             continue
@@ -479,9 +514,19 @@ def extract_address(lines: list[str]) -> str:
     return ""
 
 
-def extract_identity_fields(text: str) -> dict:
+def missing_field_warnings(fields: dict) -> list[str]:
+    messages = (
+        ("visitor_name", "Visitor name could not be identified automatically."),
+        ("id_number", "ID number could not be identified automatically."),
+        ("date_of_birth", "Date of birth was not available or not legible."),
+        ("address", "Address was not available on the scanned side of the document."),
+    )
+    return [message for key, message in messages if not fields.get(key)]
+
+
+def extract_identity_fields(text: str, document_type: str | None = None) -> dict:
     lines = normalize_lines(text)
-    doc_type = detect_document_type(text)
+    doc_type = document_type or detect_document_type(text)
     warnings: list[str] = []
 
     name = extract_name(lines, doc_type)
@@ -489,27 +534,16 @@ def extract_identity_fields(text: str) -> dict:
     warnings.extend(id_warnings)
     dob, dob_warnings = extract_date_of_birth(text, lines)
     warnings.extend(dob_warnings)
-    gender = extract_gender(text, lines)
-    address = extract_address(lines)
-
-    if not name:
-        warnings.append("Visitor name could not be identified automatically.")
-    if not id_number:
-        warnings.append("ID number could not be identified automatically.")
-    if not dob:
-        warnings.append("Date of birth was not available or not legible.")
-    if not address:
-        warnings.append("Address was not available on the scanned side of the document.")
-
+    fields = {
+        "visitor_name": name,
+        "id_type": id_type,
+        "id_number": id_number,
+        "date_of_birth": dob.isoformat() if dob else "",
+        "gender": extract_gender(text, lines),
+        "address": extract_address(lines),
+    }
     return {
-        "fields": {
-            "visitor_name": name,
-            "id_type": id_type,
-            "id_number": id_number,
-            "date_of_birth": dob.isoformat() if dob else "",
-            "gender": gender,
-            "address": address,
-        },
+        "fields": fields,
         "document_type": doc_type,
-        "warnings": warnings,
+        "warnings": warnings + missing_field_warnings(fields),
     }

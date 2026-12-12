@@ -11,6 +11,7 @@
     ocr: station.dataset.ocrUrl,
     qr: station.dataset.qrUrl,
     capture: station.dataset.captureUrl,
+    check: station.dataset.checkUrl,
     job: station.dataset.jobTemplate,
     cancel: station.dataset.cancelTemplate,
   };
@@ -33,6 +34,7 @@
     video: document.getElementById("camera-video"),
     canvas: document.getElementById("camera-canvas"),
     still: document.getElementById("camera-still"),
+    guide: document.getElementById("camera-guide"),
     qrBox: document.getElementById("camera-qr-box"),
     capture: document.getElementById("camera-capture"),
     use: document.getElementById("camera-use"),
@@ -40,6 +42,9 @@
     qrRescan: document.getElementById("camera-qr-rescan"),
     close: document.getElementById("camera-close"),
     hint: document.getElementById("camera-hint"),
+    report: document.getElementById("camera-report"),
+    reportChip: document.getElementById("report-chip"),
+    reportNote: document.getElementById("report-note"),
     progress: document.getElementById("scan-progress"),
     bar: document.getElementById("progress-bar"),
     message: document.getElementById("progress-message"),
@@ -74,27 +79,35 @@
     EXTRACTING: "Mapping fields",
     CANCELLING: "Cancelling capture",
   };
-  var CAPTURE_HINT =
-    "Place the identity document flat inside the guide, fill most of the frame, and keep it " +
-    "steady. Avoid glare and shadows.";
+  var CAPTURE_HINT = "Align the document with the guide and wait for Document Ready.";
   // Keep native sensor detail for OCR. Never upscale: the canvas is only ever
   // scaled down from the real video/still size.
   var MAX_CAPTURE_EDGE = 2560;
   var CAPTURE_QUALITY = 0.95;
 
-  // Live focus/lighting monitor. The sharpness value is a Laplacian variance
-  // measured after resizing the central guide area to a fixed width, so the
-  // thresholds do not depend on the webcam's native resolution. Calibrated
-  // against synthetic ID cards: >= 35 is ready, < 14 is clearly blurred.
-  var FOCUS_WIDTH = 480;
-  var FOCUS_SAMPLE_MS = 350;
-  var FOCUS_READY = 35;
-  var FOCUS_MIN = 14;
-  var FOCUS_INSET = 0.15;
-  var DARK_LUMA = 45;
-  var GLARE_FRACTION = 0.14;
+  // The alignment guide decides how far away the operator holds the card, so it
+  // is sized in camera pixels, not as a share of the screen. Filling the frame
+  // would put the card closer than a fixed-focus webcam can focus. Fine print on
+  // an Aadhaar card needs about 400 px of sharp card width. A fixed-focus webcam
+  // cannot give that; its target favours focus, which still reads the ID number.
+  var GUIDE_SHARE = 0.78; // Guide width as a share of the visible preview.
+  var GUIDE_ASPECT = 85.6 / 54; // ID-1 card.
+  var CARD_PX_FIXED_FOCUS = 320;
+  // A card that fills more than 40% of the frame is nearer than many autofocus
+  // webcams can focus, so a 720p camera gets a smaller target.
+  var CARD_PX_AUTOFOCUS = 640;
+  var AUTOFOCUS_MAX_SHARE = 0.4;
+  var MAX_PREVIEW_ZOOM = 3.2;
+
+  var CHECK_INTERVAL_MS = 450;
+  var CHECK_TIMEOUT_MS = 6000;
   var FOCUS_STABILIZE_MS = 1200;
+  var REFOCUS_AFTER_MS = 4000;
+  var REFOCUS_ATTEMPTS = 3;
+  var SINGLE_SHOT_MS = 1500;
   var STILL_TIMEOUT_MS = 4000;
+  var BURST_FRAMES = 6;
+  var BURST_GAP_MS = 70;
 
   var cameraSupported = Boolean(
     navigator.mediaDevices && navigator.mediaDevices.getUserMedia
@@ -112,14 +125,21 @@
   var statusChecked = false;
 
   var monitorCanvas = document.createElement("canvas");
-  var monitorContext = monitorCanvas.getContext("2d");
-  var focusTimer = null;
-  var focusCategory = "";
-  var focusCandidate = "";
-  var focusCandidateCount = 0;
-  var focusMonitorStartedAt = 0;
-  var autofocusSupported = null; // null = not checked yet
-  var focusModeApplied = false;
+  var checkTimer = null;
+  var monitorRun = 0; // Invalidates checks that were in flight when stopped.
+  var liveStatus = "";
+  var candidateStatus = "";
+  var blurredSince = 0;
+  var refocusCount = 0;
+  var hasAutofocus = false;
+  var focusModes = [];
+  var controlsReported = false;
+  var finePrintWidth = 0;
+  var focusReport = "";
+  var captureReport = "";
+  var focusPoint = false;
+  var previewZoom = 1;
+  var captureRejected = false;
   var capturing = false;
   var qualitySummary = null;
   var scanMode = "OCR";
@@ -178,6 +198,7 @@
               var error = new Error(data.error || "The request could not be completed.");
               error.code = data.code || "";
               error.status = response.status;
+              error.quality = data.quality || null;
               throw error;
             }
             return data;
@@ -258,207 +279,363 @@
     return Boolean(stream && el.video && el.video.videoWidth > 0);
   }
 
-  function syncFrameAspect() {
+  function targetCardWidth() {
+    if (!hasAutofocus) return CARD_PX_FIXED_FOCUS;
+    return Math.min(CARD_PX_AUTOFOCUS, el.video.videoWidth * AUTOFOCUS_MAX_SHARE);
+  }
+
+  function layoutPreview() {
     if (!el.frame || !el.video) return;
     var width = el.video.videoWidth;
     var height = el.video.videoHeight;
-    if (width > 0 && height > 0) {
-      // Keep the preview and the alignment guide proportional to the real
-      // video frame so the operator aligns the card against the true edges.
-      el.frame.style.aspectRatio = width + " / " + height;
-    }
+    if (!width || !height) return;
+    // Keep the preview proportional to the real video frame, then magnify the
+    // centre. Only the view is magnified; the capture keeps the whole frame.
+    el.frame.style.aspectRatio = width + " / " + height;
+    previewZoom = Math.min(
+      MAX_PREVIEW_ZOOM, Math.max(1, (GUIDE_SHARE * width) / targetCardWidth())
+    );
+    el.video.style.transform = "scale(" + previewZoom + ")";
+    el.still.style.transform = "scale(" + previewZoom + ")";
+    var guideHeight = Math.min(0.94, (GUIDE_SHARE * width) / GUIDE_ASPECT / height);
+    el.guide.style.inset =
+      ((1 - guideHeight) / 2) * 100 + "% " + ((1 - GUIDE_SHARE) / 2) * 100 + "%";
+  }
+
+  // The guide as fractions of the full camera frame.
+  function guideInFrame() {
+    var share = GUIDE_SHARE / previewZoom;
+    var height =
+      Math.min(0.94, (GUIDE_SHARE * el.video.videoWidth) / GUIDE_ASPECT / el.video.videoHeight) /
+      previewZoom;
+    return { x: (1 - share) / 2, y: (1 - height) / 2, width: share, height: height };
   }
 
   function focusGuidanceText() {
-    if (autofocusSupported) {
-      return "Hold the document about 20–30 cm from the lens, fill the guide, and wait for " +
-        "the camera to focus. Avoid glare and shadows.";
+    if (hasAutofocus) {
+      return "Start about 20 cm away (a hand's length), fill the guide with the document, and " +
+        "hold it still while the camera focuses.";
     }
-    if (autofocusSupported === false) {
-      return "This camera has fixed focus. Move the document closer or farther until the text " +
-        "looks sharp, fill the guide, and avoid glare and shadows.";
-    }
-    return CAPTURE_HINT;
+    return "This camera cannot adjust its focus, and close objects are always blurred. Start " +
+      "about 40 cm away (a forearm's length), fill the guide, and do not move closer than that.";
   }
 
   function stopFocusMonitor() {
-    if (focusTimer) {
-      window.clearInterval(focusTimer);
-      focusTimer = null;
-    }
-    focusCategory = "";
-    focusCandidate = "";
-    focusCandidateCount = 0;
+    monitorRun += 1;
+    window.clearTimeout(checkTimer);
+    checkTimer = null;
+    liveStatus = "";
+    candidateStatus = "";
+    blurredSince = 0;
+    refocusCount = 0;
+    el.guide.classList.remove("is-ready");
   }
 
-  function applyFocusCategory(category) {
-    focusCategory = category;
-    var states = {
-      READY: ["Document Ready", "ready"],
-      SOFT: ["Focus Adjustment Required", "warning"],
-      BLUR: ["Document Too Blurry", "warning"],
-      LIGHT: ["Insufficient Lighting", "warning"],
+  function blurAdvice(quality) {
+    if (hasAutofocus) {
+      if (quality.document_detected && quality.document_width > targetCardWidth() * 1.2) {
+        return "Too close. Move the card back until it fits the guide, then hold it still.";
+      }
+      return "The text is out of focus. Hold the card still; if it stays soft, move it slightly " +
+        "farther away.";
+    }
+    if ((quality.document_width || 0) >= CARD_PX_FIXED_FOCUS * 0.8) {
+      return "Too close for this camera to focus. Move the card slowly AWAY from the camera " +
+        "until the text is sharp.";
+    }
+    return "The text is out of focus. Hold the card still and add light.";
+  }
+
+  function readyAdvice(quality) {
+    if (!quality.document_detected || !finePrintWidth || quality.document_width >= finePrintWidth) {
+      return "Text is sharp. Hold still and press Capture ID.";
+    }
+    return hasAutofocus
+      ? "Sharp, but the card is small in the picture. Move it closer until it fills the guide, " +
+        "so the small print can be read."
+      : "Text is sharp. Hold still and press Capture ID. Small print may still be missed at " +
+        "this distance.";
+  }
+
+  function statusView(status, quality) {
+    var views = {
+      READY: ["Document Ready", "ready", readyAdvice(quality)],
+      SOFT: [
+        "Focus Adjustment Required", "warning",
+        "Almost sharp. " + (hasAutofocus
+          ? "Hold still while the camera focuses."
+          : "Move the card slightly farther away and hold it still."),
+      ],
+      BLURRY: ["Document Too Blurry", "warning", blurAdvice(quality)],
+      LIGHTING: [
+        "Insufficient Lighting", "warning",
+        "The document is not lit well enough. Add light and avoid reflections and shadows.",
+      ],
+      TOO_SMALL: [
+        "Focus Adjustment Required", "warning",
+        "The document is too far away. Move it slowly closer until it fills the guide.",
+      ],
+      NOT_DETECTED: ["Document Not Detected", "warning", focusGuidanceText()],
     };
-    var state = states[category] || states.SOFT;
-    setState(state[0], state[1]);
+    return views[status] || views.NOT_DETECTED;
+  }
+
+  function showLiveStatus(status, quality) {
+    var view = statusView(status, quality);
+    if (status !== liveStatus) {
+      liveStatus = status;
+      setState(view[0], view[1]);
+      el.guide.classList.toggle("is-ready", status === "READY");
+    }
+    // Keep the "QR data found" instruction visible during a combined scan.
+    if (!(scanMode === "COMBINED" && qrData)) el.hint.textContent = view[2];
     var meta = el.video.videoWidth + " × " + el.video.videoHeight;
-    if (category === "READY") {
-      meta += " · in focus";
-    } else if (category === "SOFT") {
-      meta += " · adjusting focus";
-    } else if (category === "BLUR") {
-      meta += " · too blurry";
-    } else {
-      meta += " · check the lighting";
-    }
+    if (quality.document_detected) meta += " · document " + quality.document_width + " px wide";
     setHeader(lastDeviceLabel, meta);
+    focusReport = describeFocusQuality(status, quality);
+    renderCameraReport();
   }
 
-  function registerFocusCategory(category) {
-    if (category === focusCategory) {
-      focusCandidate = "";
-      focusCandidateCount = 0;
-      return;
-    }
-    if (category === focusCandidate) {
-      focusCandidateCount += 1;
-    } else {
-      focusCandidate = category;
-      focusCandidateCount = 1;
-    }
-    // Require two consecutive samples so the status does not flicker.
-    if (focusCandidateCount >= 2) {
-      focusCandidate = "";
-      focusCandidateCount = 0;
-      applyFocusCategory(category);
-    }
-  }
+  /* Camera report: only what the browser, the video frame and Django measured. */
 
-  function sampleFocus() {
-    if (!monitorContext || !cameraReady() || busy || cameraOpening) return;
-    if (el.stage.hidden || el.video.hidden) return;
-    if (Date.now() - focusMonitorStartedAt < FOCUS_STABILIZE_MS) return;
-
-    var videoWidth = el.video.videoWidth;
-    var videoHeight = el.video.videoHeight;
-    var sourceX = Math.round(videoWidth * FOCUS_INSET);
-    var sourceY = Math.round(videoHeight * FOCUS_INSET);
-    var sourceW = videoWidth - sourceX * 2;
-    var sourceH = videoHeight - sourceY * 2;
-    if (sourceW < 16 || sourceH < 16) return;
-
-    var width = FOCUS_WIDTH;
-    var height = Math.max(1, Math.round((sourceH * width) / sourceW));
-    monitorCanvas.width = width;
-    monitorCanvas.height = height;
-
-    var pixels;
+  function activeFocusMode() {
     try {
-      monitorContext.drawImage(
-        el.video, sourceX, sourceY, sourceW, sourceH, 0, 0, width, height
-      );
-      pixels = monitorContext.getImageData(0, 0, width, height).data;
+      return (track && track.getSettings && track.getSettings().focusMode) || "";
     } catch (error) {
+      return "";
+    }
+  }
+
+  function describeAutofocus() {
+    if (!hasAutofocus) {
+      if (focusModes.length) return "Not supported (" + focusModes.join(", ") + " focus only)";
+      return controlsReported
+        ? "Not supported (fixed focus)"
+        : "Not reported by this browser; treated as fixed focus";
+    }
+    if (focusModes.indexOf("continuous") === -1) return "Supported (single-shot only)";
+    var active = activeFocusMode();
+    return active === "continuous"
+      ? "Supported, continuous autofocus is on"
+      : "Supported, but continuous autofocus is not on (current mode: " + (active || "unknown") + ")";
+  }
+
+  function describeFocusQuality(status, quality) {
+    var label = {
+      READY: "Sharp",
+      SOFT: "Slightly soft",
+      BLURRY: "Too blurry to read",
+      LIGHTING: "Not enough light to judge",
+      TOO_SMALL: "Document too far away",
+      NOT_DETECTED: "No document in view",
+    }[status] || "Not measured";
+    if (status === "NOT_DETECTED" || quality.sharpness === undefined) return label;
+    var text = label + " · sharpness " + quality.sharpness;
+    if (!quality.document_detected) return text;
+    text += " · card " + quality.document_width + " px wide";
+    if (finePrintWidth && quality.document_width < finePrintWidth) {
+      text += " (small print needs about " + finePrintWidth + ")";
+    }
+    return text;
+  }
+
+  function describeCapture(verdict, quality) {
+    var text = verdict + " · " + capturedSize();
+    if (quality && quality.sharpness !== undefined) {
+      text += " · sharpness " + quality.sharpness + " · paper brightness " +
+        Math.round(quality.white_level) + " of 255";
+    }
+    return text;
+  }
+
+  function setCaptureReport(text) {
+    captureReport = text;
+    renderCameraReport();
+  }
+
+  function setReportRow(id, text) {
+    document.getElementById(id).textContent = text;
+  }
+
+  function renderCameraReport() {
+    if (track && cameraReady()) {
+      var width = el.video.videoWidth;
+      var height = el.video.videoHeight;
+      var limits = trackCapabilities();
+      var size = width + " × " + height;
+      if (limits.width && limits.width.max > width) {
+        size += " (camera maximum " + limits.width.max + " × " + limits.height.max + ")";
+      } else if (limits.width && limits.width.max) {
+        size += " (camera maximum)";
+      }
+      setReportRow("report-model", lastDeviceLabel);
+      setReportRow("report-resolution", size);
+      setReportRow("report-autofocus", describeAutofocus());
+      setReportRow("report-modes", focusModes.length ? focusModes.join(", ") : "None reported");
+      el.reportChip.textContent =
+        hasAutofocus ? "Autofocus"
+          : focusModes.length ? "Manual focus"
+          : controlsReported ? "Fixed focus" : "Focus unknown";
+      el.reportChip.className = "ocr-status-chip " + (hasAutofocus ? "is-success" : "is-partial");
+      el.reportNote.textContent = hasAutofocus
+        ? "Distance: about 20 cm, until the card fills the guide."
+        : "Distance: about 40 cm. Small print such as the name and date of birth may not be " +
+          "readable with this camera; type those details from the card.";
+      el.report.hidden = false;
+    }
+    setReportRow("report-focus", focusReport || "Not measured yet");
+    setReportRow("report-capture", captureReport || "No photo captured yet");
+  }
+
+  // Autofocus webcams can settle on the background. Make one look again at the
+  // document, then always hand control back to continuous autofocus.
+  function restartFocus() {
+    var current = track;
+    var singleShot = focusModes.indexOf("single-shot") !== -1;
+    var continuous = focusModes.indexOf("continuous") !== -1;
+    if (!singleShot && !(continuous && focusModes.indexOf("manual") !== -1)) return;
+    var request = { focusMode: singleShot ? "single-shot" : "manual" };
+    if (singleShot && focusPoint) request.pointsOfInterest = [{ x: 0.5, y: 0.5 }];
+    current
+      .applyConstraints({ advanced: [request] })
+      .then(function () { return delay(singleShot ? SINGLE_SHOT_MS : 150); })
+      .catch(function () {
+        /* The camera keeps its current focus mode. */
+      })
+      .then(function () {
+        if (!continuous || track !== current) return undefined;
+        return current.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+      })
+      .catch(function () {
+        /* The report shows the mode the camera is really in. */
+      })
+      .then(renderCameraReport);
+  }
+
+  function refocusIfStuck(status) {
+    if (status !== "BLURRY" && status !== "SOFT") {
+      blurredSince = 0;
+      refocusCount = 0;
       return;
     }
+    if (!blurredSince) blurredSince = Date.now();
+    // Stop after a few tries: constant refocusing would blur every capture.
+    if (!hasAutofocus || !track || refocusCount >= REFOCUS_ATTEMPTS) return;
+    if (Date.now() - blurredSince < REFOCUS_AFTER_MS) return;
+    blurredSince = Date.now();
+    refocusCount += 1;
+    restartFocus();
+  }
 
-    var count = width * height;
-    var gray = new Float32Array(count);
-    var total = 0;
-    for (var index = 0, point = 0; index < pixels.length; index += 4, point += 1) {
-      var luma =
-        0.299 * pixels[index] + 0.587 * pixels[index + 1] + 0.114 * pixels[index + 2];
-      gray[point] = luma;
-      total += luma;
-    }
-    var brightness = total / count;
+  function postImage(url, image, guide, extra, options) {
+    return requestJSON(url, Object.assign({
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRFToken": csrfToken(),
+      },
+      body: JSON.stringify(Object.assign(
+        { image: image, source_label: lastDeviceLabel, guide: guide }, extra || {}
+      )),
+    }, options || {}));
+  }
 
-    // Approximate Gaussian sigma 0.8 before the Laplacian so sensor noise does
-    // not make an out-of-focus frame look sharp.
-    var smooth = new Float32Array(count);
-    for (var y = 1; y < height - 1; y += 1) {
-      var row = y * width;
-      for (var x = 1; x < width - 1; x += 1) {
-        var at = row + x;
-        smooth[at] = (
-          gray[at - width - 1] + 2 * gray[at - width] + gray[at - width + 1] +
-          2 * gray[at - 1] + 4 * gray[at] + 2 * gray[at + 1] +
-          gray[at + width - 1] + 2 * gray[at + width] + gray[at + width + 1]
-        ) / 16;
-      }
+  // Django grades preview frames with the detector and limits used for the real
+  // capture, so "Document Ready" always means the document and not the scenery.
+  function checkLiveFrame(run) {
+    if (run !== monitorRun) return;
+    function again() {
+      if (run !== monitorRun) return;
+      checkTimer = window.setTimeout(function () { checkLiveFrame(run); }, CHECK_INTERVAL_MS);
     }
-
-    var sum = 0;
-    var sumSquares = 0;
-    var samples = 0;
-    for (var rowIndex = 1; rowIndex < height - 1; rowIndex += 1) {
-      var base = rowIndex * width;
-      for (var column = 1; column < width - 1; column += 1) {
-        var offset = base + column;
-        var laplacian = (
-          smooth[offset - 1] + smooth[offset + 1] +
-          smooth[offset - width] + smooth[offset + width] - 4 * smooth[offset]
-        );
-        sum += laplacian;
-        sumSquares += laplacian * laplacian;
-        samples += 1;
-      }
+    if (document.hidden || busy || capturing || !cameraReady()) {
+      again();
+      return;
     }
-    if (!samples) return;
-    var mean = sum / samples;
-    var variance = sumSquares / samples - mean * mean;
-
-    var category;
-    if (brightness < DARK_LUMA || brightness > 249) {
-      category = "LIGHT";
-    } else if (variance < FOCUS_MIN) {
-      category = "BLUR";
-    } else if (variance < FOCUS_READY) {
-      category = "SOFT";
-    } else {
-      category = "READY";
+    var image;
+    try {
+      image = drawFrame(monitorCanvas, el.video).toDataURL("image/jpeg", 0.9);
+    } catch (error) {
+      again();
+      return;
     }
-    registerFocusCategory(category);
+    postImage(urls.check, image, guideInFrame(), null, {
+      timeoutMs: CHECK_TIMEOUT_MS,
+      timeoutMessage: "The live focus check timed out.",
+    })
+      .then(function (result) {
+        if (run !== monitorRun || capturing) return;
+        finePrintWidth = result.fine_print_width || 0;
+        refocusIfStuck(result.status);
+        // Two matching results in a row stop the status from flickering.
+        if (result.status === liveStatus || result.status === candidateStatus) {
+          showLiveStatus(result.status, result.quality || {});
+        }
+        candidateStatus = result.status;
+      })
+      .catch(function () {
+        if (run !== monitorRun) return;
+        // Never leave an old "ready" on screen when frames are not being checked.
+        liveStatus = "";
+        el.guide.classList.remove("is-ready");
+        setState("Camera Connected", "warning");
+        focusReport = "Live check unavailable";
+        renderCameraReport();
+        el.hint.textContent =
+          "Live focus check unavailable. Capture when the text in the preview looks sharp.";
+      })
+      .then(again);
   }
 
   function startFocusMonitor() {
     stopFocusMonitor();
-    focusMonitorStartedAt = Date.now();
-    if (!monitorContext) return;
-    focusTimer = window.setInterval(sampleFocus, FOCUS_SAMPLE_MS);
-    sampleFocus();
+    checkLiveFrame(monitorRun);
   }
 
-  function configureFocus() {
-    if (!track) return Promise.resolve(false);
-    var capabilities = null;
+  function trackCapabilities() {
     try {
-      if (typeof track.getCapabilities === "function") {
-        capabilities = track.getCapabilities();
-      }
+      return (track && track.getCapabilities && track.getCapabilities()) || {};
     } catch (error) {
-      capabilities = null;
+      return {};
     }
-    if (!capabilities || !("focusMode" in capabilities)) {
-      autofocusSupported = null; // The browser does not expose focus controls.
-      return Promise.resolve(false);
-    }
-    var modes = capabilities.focusMode || [];
-    if (modes.indexOf("continuous") === -1) {
-      autofocusSupported = false;
-      return Promise.resolve(false);
-    }
-    autofocusSupported = true;
+  }
+
+  // Ideal constraints are only a request. If the browser opened a smaller mode
+  // than the camera offers, ask once more on the same track (no restart). This
+  // runs before the focus request, because it replaces the track's constraints.
+  function verifyResolution() {
+    var limits = trackCapabilities();
+    var best = Math.min(1920, (limits.width && limits.width.max) || 0);
+    if (!track || best <= el.video.videoWidth) return Promise.resolve();
     return track
-      .applyConstraints({ advanced: [{ focusMode: "continuous" }] })
-      .then(function () {
-        focusModeApplied = true;
-        return true;
+      .applyConstraints({
+        width: { ideal: best },
+        height: { ideal: best >= 1920 ? 1080 : best >= 1280 ? 720 : 480 },
       })
+      .then(function () { return delay(300); })
       .catch(function () {
-        focusModeApplied = false;
-        return false;
+        /* Keep the mode the camera already delivers. */
       });
+  }
+
+  // A webcam without an adjustable lens reports no focusMode, or only "none" or
+  // "manual". Treating "unknown" as fixed focus is safe: the longer working
+  // distance also suits cameras that can focus.
+  function configureFocus() {
+    var capabilities = trackCapabilities();
+    focusModes = Array.prototype.slice.call(capabilities.focusMode || []);
+    focusPoint = "pointsOfInterest" in capabilities;
+    // Other lens and image controls without focusMode mean the driver has no
+    // focus control. No controls at all means the browser does not say.
+    controlsReported = ["focusMode", "exposureMode", "whiteBalanceMode", "brightness"].some(
+      function (name) { return name in capabilities; }
+    );
+    hasAutofocus =
+      focusModes.indexOf("continuous") !== -1 || focusModes.indexOf("single-shot") !== -1;
+    if (!track || focusModes.indexOf("continuous") === -1) return Promise.resolve();
+    return track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(function () {
+      /* The camera keeps its default focus behaviour. */
+    });
   }
 
   function stopQrDetection() {
@@ -482,10 +659,11 @@
     var top = Math.max(0, Math.min.apply(Math, ys));
     var right = Math.min(width, Math.max.apply(Math, xs));
     var bottom = Math.min(height, Math.max.apply(Math, ys));
-    el.qrBox.style.left = (left / width * 100) + "%";
-    el.qrBox.style.top = (top / height * 100) + "%";
-    el.qrBox.style.width = ((right - left) / width * 100) + "%";
-    el.qrBox.style.height = ((bottom - top) / height * 100) + "%";
+    // Map frame coordinates into the magnified preview.
+    el.qrBox.style.left = ((left / width - 0.5) * previewZoom + 0.5) * 100 + "%";
+    el.qrBox.style.top = ((top / height - 0.5) * previewZoom + 0.5) * 100 + "%";
+    el.qrBox.style.width = ((right - left) / width) * previewZoom * 100 + "%";
+    el.qrBox.style.height = ((bottom - top) / height) * previewZoom * 100 + "%";
     el.qrBox.hidden = false;
   }
 
@@ -640,43 +818,99 @@
     });
   }
 
-  // Prefer ImageCapture's still photo (native sensor resolution) and fall back
-  // to the video frame when the browser or camera does not support it.
-  function grabStillSource() {
-    if (!track || typeof window.ImageCapture !== "function") {
-      return Promise.resolve(el.video);
+  // Copy a frame at its real pixel size. Only very large stills are scaled down;
+  // nothing is ever enlarged and passed off as extra resolution.
+  function drawFrame(canvas, source) {
+    var width = source.naturalWidth || source.videoWidth || source.width;
+    var height = source.naturalHeight || source.videoHeight || source.height;
+    if (!width || !height) throw new Error("The camera returned an empty frame.");
+    var scale = Math.min(1, MAX_CAPTURE_EDGE / Math.max(width, height));
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    var context = canvas.getContext("2d");
+    if (!context) throw new Error("The browser could not prepare the photo.");
+    context.drawImage(source, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  }
+
+  // Edge energy inside the guide, used only to rank frames of the same scene.
+  function frameDetail(canvas, guide) {
+    var width = 480;
+    var sourceWidth = canvas.width * guide.width;
+    var sourceHeight = canvas.height * guide.height;
+    var height = Math.max(2, Math.round((sourceHeight * width) / sourceWidth));
+    var sample = document.createElement("canvas");
+    sample.width = width;
+    sample.height = height;
+    var context = sample.getContext("2d", { willReadFrequently: true });
+    context.drawImage(
+      canvas, canvas.width * guide.x, canvas.height * guide.y, sourceWidth, sourceHeight,
+      0, 0, width, height
+    );
+    var pixels = context.getImageData(0, 0, width, height).data;
+    var total = 0;
+    for (var y = 0; y < height - 1; y += 1) {
+      for (var x = 0; x < width - 1; x += 1) {
+        var at = (y * width + x) * 4 + 1; // Green carries most luminance detail.
+        var across = pixels[at] - pixels[at + 4];
+        var down = pixels[at] - pixels[at + width * 4];
+        total += across * across + down * down;
+      }
     }
-    var capture = null;
+    return total / (width * height);
+  }
+
+  // Hand shake and focus hunting differ from frame to frame, so take a short
+  // burst and keep the sharpest one.
+  function grabSharpestFrame(guide) {
+    var best = null;
+    function next(remaining) {
+      var canvas = drawFrame(document.createElement("canvas"), el.video);
+      var detail = frameDetail(canvas, guide);
+      if (!best || detail > best.detail) {
+        best = { canvas: canvas, detail: detail, source: "video frame" };
+      }
+      if (remaining <= 1) return best;
+      return delay(BURST_GAP_MS).then(function () { return next(remaining - 1); });
+    }
+    return Promise.resolve(BURST_FRAMES).then(next);
+  }
+
+  // ImageCapture pauses and reconfigures the camera, so use it only when the
+  // camera reports stills larger than its video, and keep the still only when
+  // it shows the same view at least as sharply.
+  function grabLargerStill(frame, guide) {
+    if (!track || typeof window.ImageCapture !== "function") return Promise.resolve(frame);
+    var capture;
     try {
       capture = new window.ImageCapture(track);
     } catch (error) {
-      capture = null;
+      return Promise.resolve(frame);
     }
-    if (!capture || typeof capture.takePhoto !== "function") {
-      return Promise.resolve(el.video);
-    }
-
-    var pending = Promise.resolve().then(function () {
-      return capture.takePhoto();
-    });
-    var timeout = new Promise(function (resolve, reject) {
-      window.setTimeout(function () {
-        reject(new Error("The camera did not return a still photo in time."));
-      }, STILL_TIMEOUT_MS);
-    });
-
-    return Promise.race([pending, timeout])
-      .then(function (blob) {
-        if (!blob || !blob.size) throw new Error("The camera returned an empty still photo.");
-        return loadBlobImage(blob);
+    var work = Promise.resolve()
+      .then(function () { return capture.getPhotoCapabilities(); })
+      .then(function (limits) {
+        var width = limits.imageWidth && limits.imageWidth.max;
+        var height = limits.imageHeight && limits.imageHeight.max;
+        if (!width || !height || width <= frame.canvas.width) return null;
+        return capture.takePhoto({ imageWidth: width, imageHeight: height });
       })
+      .then(function (blob) { return blob && blob.size ? loadBlobImage(blob) : null; });
+    var timeout = delay(STILL_TIMEOUT_MS).then(function () { return null; });
+    return Promise.race([work, timeout])
       .then(function (image) {
-        image.__stillSource = "still";
-        return image;
+        if (!image || image.naturalWidth <= frame.canvas.width) return frame;
+        var sameView = Math.abs(
+          image.naturalWidth / image.naturalHeight - frame.canvas.width / frame.canvas.height
+        ) < 0.02;
+        if (!sameView) return frame;
+        var canvas = drawFrame(document.createElement("canvas"), image);
+        var detail = frameDetail(canvas, guide);
+        return detail >= frame.detail * 0.95
+          ? { canvas: canvas, detail: detail, source: "full-resolution still" }
+          : frame;
       })
-      .catch(function () {
-        return el.video;
-      });
+      .catch(function () { return frame; });
   }
 
   function updateButtons() {
@@ -689,7 +923,7 @@
     el.device.disabled = busy || cameraOpening || capturing;
     el.clear.disabled = busy;
     el.capture.disabled = busy || cameraOpening || capturing || !cameraReady();
-    el.use.disabled = busy || capturing || !capturedImage;
+    el.use.disabled = busy || capturing || !capturedImage || captureRejected;
     el.retake.disabled = busy || cameraOpening || capturing;
     el.close.disabled = busy || cameraOpening || capturing;
     el.apply.disabled = busy;
@@ -804,6 +1038,7 @@
     el.use.hidden = true;
     el.retake.hidden = true;
     el.hint.textContent = focusGuidanceText();
+    captureRejected = false;
   }
 
   function showCapturedStage() {
@@ -1072,7 +1307,8 @@
       track.addEventListener("ended", cameraLost);
       if ("onmute" in track) {
         track.addEventListener("mute", function () {
-          if (track && track.muted) cameraLost();
+          // Taking a still briefly mutes the track on some webcams.
+          if (track && track.muted && !capturing) cameraLost();
         });
       }
     }
@@ -1126,32 +1362,46 @@
     requestUserMedia(constraints)
       .then(adoptStream)
       .then(function () {
-        cameraOpening = false;
         streamLost = false;
         capturedMeta = null;
+        setState("Camera Connected", "ready");
+        return verifyResolution().then(configureFocus);
+      })
+      .then(function () {
+        cameraOpening = false;
+        if (!stream) return undefined;
+        layoutPreview();
         showLiveStage();
-        syncFrameAspect();
-        setState("Autofocus Initializing", "warning");
-        setHeader(
-          lastDeviceLabel,
-          el.video.videoWidth + " × " + el.video.videoHeight + " · focusing"
-        );
+        focusReport = "";
+        setCaptureReport("");
+        var size = el.video.videoWidth + " × " + el.video.videoHeight;
+        if (hasAutofocus) {
+          setState("Autofocus Initializing", "warning");
+          setHeader(lastDeviceLabel, size + " · focusing");
+        } else {
+          setHeader(
+            lastDeviceLabel,
+            size + (controlsReported ? " · fixed-focus camera" : " · focus control not reported")
+          );
+        }
         scanError = "";
         updateError();
         updateButtons();
         refreshCameraListOnly();
-        return configureFocus()
-          .then(function () {
-            if (!stream) return Promise.resolve();
-            el.hint.textContent = focusGuidanceText();
-            return delay(FOCUS_STABILIZE_MS);
-          })
-          .then(function () {
-            if (!stream) return;
-            if (scanMode !== "QR") startFocusMonitor();
-            if (scanMode === "QR" || scanMode === "COMBINED") startQrDetection();
-            updateButtons();
-          });
+        // Exposure settles on every webcam; focus too where the lens can move.
+        return delay(FOCUS_STABILIZE_MS).then(function () {
+          // Some browsers list the focus controls only after the stream settles.
+          if (stream && !focusModes.length) return configureFocus();
+          return undefined;
+        }).then(function () {
+          if (!stream || el.stage.hidden) return;
+          if (hasAutofocus) layoutPreview();
+          renderCameraReport();
+          if (capturing || capturedImage) return;
+          if (scanMode !== "QR") startFocusMonitor();
+          if (scanMode === "QR" || scanMode === "COMBINED") startQrDetection();
+          updateButtons();
+        });
       })
       .catch(function (error) {
         cameraOpening = false;
@@ -1198,8 +1448,11 @@
         "offline",
         "Camera could not start",
         "Check the camera connection and close other apps using it",
-        error.message ||
-          "The camera could not be initialized. Close other apps that use the webcam and try again."
+        name === "NotReadableError" || name === "TrackStartError"
+          ? "The webcam is being used by another program or browser tab. Close it there, then " +
+            "press Scan ID again."
+          : error.message ||
+            "The camera could not be initialized. Close other apps that use the webcam and try again."
       );
       return;
     }
@@ -1243,51 +1496,29 @@
       return;
     }
 
-    if (focusCategory === "LIGHT") {
-      scanError =
-        "The camera view is not lit well enough to read the document. Improve the lighting, " +
-        "avoid glare, and wait for Document Ready before capturing.";
-      setState("Insufficient Lighting", "warning");
-      setHeader(lastDeviceLabel, "Improve the lighting before capturing");
-      updateError();
-      return;
-    }
     capturing = true;
+    captureRejected = false;
     scanError = "";
     updateError();
     updateButtons();
+    stopFocusMonitor();
+    el.hint.textContent = "Capturing. Hold the document still.";
 
-    grabStillSource()
-      .then(function (source) {
-        var sourceWidth =
-          source.naturalWidth || source.videoWidth || source.width || width;
-        var sourceHeight =
-          source.naturalHeight || source.videoHeight || source.height || height;
-        if (!sourceWidth || !sourceHeight) {
-          throw new Error("The camera returned an empty frame.");
-        }
-
-        // Only ever scale down; native sensor detail is preserved for OCR.
-        var scale = Math.min(1, MAX_CAPTURE_EDGE / Math.max(sourceWidth, sourceHeight));
-        var targetWidth = Math.max(1, Math.round(sourceWidth * scale));
-        var targetHeight = Math.max(1, Math.round(sourceHeight * scale));
-        el.canvas.width = targetWidth;
-        el.canvas.height = targetHeight;
-
-        var context = el.canvas.getContext("2d");
-        if (!context) {
-          throw new Error("The browser could not prepare the photo.");
-        }
-        context.drawImage(source, 0, 0, targetWidth, targetHeight);
-        var image = el.canvas.toDataURL("image/jpeg", CAPTURE_QUALITY);
+    var guide = guideInFrame();
+    var run = monitorRun;
+    grabSharpestFrame(guide)
+      .then(function (frame) { return grabLargerStill(frame, guide); })
+      .then(function (frame) {
+        var image = frame.canvas.toDataURL("image/jpeg", CAPTURE_QUALITY);
         if (!image || image === "data:,") {
           throw new Error("The camera returned an empty frame.");
         }
         capturedImage = image;
         capturedMeta = {
-          width: targetWidth,
-          height: targetHeight,
-          source: source.__stillSource || "canvas",
+          width: frame.canvas.width,
+          height: frame.canvas.height,
+          source: frame.source,
+          guide: guide,
         };
       })
       .catch(function (error) {
@@ -1302,19 +1533,61 @@
       })
       .then(function () {
         capturing = false;
-        if (capturedImage) {
+        if (capturedImage && stream && run === monitorRun) {
           el.still.src = capturedImage;
           showCapturedStage();
           setState("Document Captured", "ready");
-          setHeader(
-            lastDeviceLabel,
-            capturedMeta.width + " × " + capturedMeta.height + " · " +
-              (capturedMeta.source === "still" ? "full-resolution still" : "video frame")
-          );
-          scanError = "";
-          updateError();
+          setHeader(lastDeviceLabel, capturedSize());
+          if (scanMode !== "QR") checkCapturedPhoto();
+          setCaptureReport(describeCapture("Not graded", null));
+        } else {
+          capturedImage = "";
+          if (stream && scanMode !== "QR") startFocusMonitor();
         }
         updateButtons();
+      });
+  }
+
+  function capturedSize() {
+    return capturedMeta.width + " × " + capturedMeta.height + " · " + capturedMeta.source;
+  }
+
+  function rejectCapture(code, message, quality) {
+    captureRejected = true;
+    // With no document, the measurements describe the background: leave them out.
+    setCaptureReport(describeCapture(
+      "Refused: " + captureFailureStatus(code), code === "DOCUMENT_NOT_DETECTED" ? null : quality
+    ));
+    setState(captureFailureStatus(code), "warning");
+    setHeader(lastDeviceLabel, capturedSize() + " · not readable");
+    el.hint.textContent = "This photo was not sent to OCR. Press Retake to try again.";
+    scanError = message;
+    updateError();
+    updateButtons();
+  }
+
+  // Grade the still at once, so an unreadable photo never reaches OCR.
+  function checkCapturedPhoto() {
+    var image = capturedImage;
+    setState("Image Quality Checking", "warning");
+    postImage(urls.check, image, capturedMeta.guide, null, { timeoutMs: 15000 })
+      .then(function (result) {
+        if (capturedImage !== image || busy) return;
+        if (result.code) {
+          rejectCapture(result.code, result.message, result.quality);
+          return;
+        }
+        setCaptureReport(
+          describeCapture(result.status === "SOFT" ? "Passed, slightly soft" : "Passed", result.quality)
+        );
+        setState("Image Quality Passed", "ready");
+        el.hint.textContent = result.status === "SOFT"
+          ? "Readable, but slightly soft. Use this photo, or retake it for a better result."
+          : "The text is sharp. Use this photo, or retake it.";
+      })
+      .catch(function () {
+        // The same check runs again on submission, so the operator may go on.
+        if (capturedImage === image && !busy) setState("Document Captured", "ready");
       });
   }
 
@@ -1322,11 +1595,12 @@
     if (busy || capturing || !stream) return;
     capturedImage = "";
     capturedMeta = null;
+    terminalFailure = false;
     el.still.removeAttribute("src");
     showLiveStage();
-    syncFrameAspect();
-    setState("Focus Adjustment Required", "warning");
-    setHeader(lastDeviceLabel, el.video.videoWidth + " × " + el.video.videoHeight + " · focusing");
+    layoutPreview();
+    setState("Camera Connected", "ready");
+    setHeader(lastDeviceLabel, el.video.videoWidth + " × " + el.video.videoHeight + " · live preview");
     scanError = "";
     updateError();
     if (scanMode !== "QR") startFocusMonitor();
@@ -1352,18 +1626,10 @@
     setSteps("FETCHING", null);
     updateButtons();
 
-    requestJSON(urls.capture, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-CSRFToken": csrfToken(),
-      },
-      body: JSON.stringify({
-        image: capturedImage,
-        source_label: lastDeviceLabel,
-        scan_mode: scanMode,
-        qr_payload: scanMode === "COMBINED" ? qrPayload : "",
-      }),
+    postImage(urls.capture, capturedImage, capturedMeta.guide, {
+      scan_mode: scanMode,
+      qr_payload: scanMode === "COMBINED" ? qrPayload : "",
+    }, {
       timeoutMs: 60000,
       timeoutCode: "CAPTURE_TIMEOUT",
       timeoutMessage:
@@ -1392,6 +1658,7 @@
         scanError = error.message;
         updateError();
         showCapturedStage();
+        if (error.status === 422) rejectCapture(error.code, error.message, error.quality);
         updateButtons();
       });
   }
@@ -1880,11 +2147,11 @@
   });
 
   el.video.addEventListener("loadedmetadata", function () {
-    syncFrameAspect();
+    layoutPreview();
     updateButtons();
   });
   el.video.addEventListener("playing", function () {
-    syncFrameAspect();
+    layoutPreview();
     updateButtons();
   });
 

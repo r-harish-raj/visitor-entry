@@ -206,6 +206,7 @@ class ScanJobStore:
         warnings: list[str] | None = None,
         qr_result: dict | None = None,
         qr_enabled: bool = False,
+        document_quad=None,
     ) -> ScanJob:
         """Create a job from a validated webcam still (no hardware access here)."""
         self._cleanup()
@@ -233,7 +234,7 @@ class ScanJobStore:
             self._jobs[job.id] = job
         thread = threading.Thread(
             target=self._run_capture,
-            args=(job, list(warnings or []), qr_result, qr_enabled),
+            args=(job, list(warnings or []), qr_result, qr_enabled, document_quad),
             daemon=True,
             name=f"capture-ocr-{job.id[:8]}",
         )
@@ -390,6 +391,7 @@ class ScanJobStore:
         capture_warnings: list[str],
         qr_result: dict | None = None,
         qr_enabled: bool = False,
+        document_quad=None,
     ):
         try:
             if job.cancel_event.is_set():
@@ -422,7 +424,9 @@ class ScanJobStore:
                 }.get(stage, percent)
                 self._set(job, stage, stage, mapped, message)
 
-            ocr_result = ocr.process_document(str(job.image_path), progress=progress)
+            ocr_result = ocr.process_document(
+                str(job.image_path), progress=progress, quad=document_quad
+            )
             if job.cancel_event.is_set():
                 self._finish(job, "CANCELLED", "Capture cancelled.", "Capture cancelled by the operator.")
                 return
