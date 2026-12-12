@@ -1,0 +1,100 @@
+{% load static %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Operator sign in · {{ gate_name }}</title>
+  <link rel="stylesheet" href="{% static 'css/app.css' %}">
+</head>
+<body class="login-page">
+  <a class="skip-link" href="#login-form">Skip to sign in</a>
+
+  <svg xmlns="http://www.w3.org/2000/svg" class="sr-only" aria-hidden="true">
+    <symbol id="icon-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/>
+    </symbol>
+  </svg>
+
+  <section class="login-brand-panel" aria-label="{{ gate_name }} visitor control">
+    <div class="login-brand">
+      <span class="brand-mark" aria-hidden="true">MG</span>
+      <span class="brand-copy">
+        <span class="brand-title">{{ gate_name }}</span>
+        <span class="brand-subtitle">Visitor entry control</span>
+      </span>
+    </div>
+
+    <div class="login-hero">
+      <p class="eyebrow">Gate operations · Restricted access</p>
+      <h1>Gate<span>Log.</span></h1>
+      <p>Digitally record every visitor at the mill gate, capture identity documents with the gate webcam, and keep one verified entry register for outside and other mill visitors.</p>
+    </div>
+
+    <div class="login-meta">
+      <span><i></i> Physical ID scanning</span>
+      <span><i></i> Tesseract OCR</span>
+      <span><i></i> Manual gate control</span>
+    </div>
+  </section>
+
+  <section class="login-form-panel">
+    <div class="login-form-wrap">
+      <p class="eyebrow">Authorized operators only</p>
+      <h2>Operator<br>sign in</h2>
+      <p>Use the account issued to you by the mill gate administrator.</p>
+
+      <form class="login-form" method="post" action="{% url 'login' %}" id="login-form" novalidate>
+        {% csrf_token %}
+        {% if form.non_field_errors %}
+        <div class="login-error" role="alert">
+          {% for error in form.non_field_errors %}{{ error }}{% if not forloop.last %}<br>{% endif %}{% endfor %}
+        </div>
+        {% endif %}
+
+        <div class="field-group{% if form.username.errors %} has-error{% endif %}">
+          <label class="field-label" for="{{ form.username.id_for_label }}">Username <span class="req">*</span></label>
+          <input
+            class="field-input"
+            type="text"
+            name="{{ form.username.html_name }}"
+            id="{{ form.username.id_for_label }}"
+            value="{{ form.username.value|default:'' }}"
+            autocomplete="username"
+            autocapitalize="none"
+            autocorrect="off"
+            spellcheck="false"
+            required
+            autofocus
+          >
+          {% for error in form.username.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+        </div>
+
+        <div class="field-group{% if form.password.errors %} has-error{% endif %}">
+          <label class="field-label" for="{{ form.password.id_for_label }}">Password <span class="req">*</span></label>
+          <input
+            class="field-input"
+            type="password"
+            name="{{ form.password.html_name }}"
+            id="{{ form.password.id_for_label }}"
+            autocomplete="current-password"
+            required
+          >
+          {% for error in form.password.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+        </div>
+
+        {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+        <button class="btn btn-primary" type="submit">
+          <svg aria-hidden="true"><use href="#icon-shield"/></svg> Enter gate log
+        </button>
+      </form>
+
+      <p class="login-foot">
+        Sessions are limited to this workstation. Visitor identity fields are encrypted at rest.
+        If you need an account, contact the mill gate administrator.
+      </p>
+    </div>
+  </section>
+</body>
+</html>

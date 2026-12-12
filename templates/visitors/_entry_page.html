@@ -1,0 +1,205 @@
+{% load static %}
+<section class="entry-head">
+  <div>
+    <a class="back-link" href="{% url 'dashboard' %}">
+      <svg aria-hidden="true"><use href="#icon-arrow-left"/></svg> Gate log
+    </a>
+    <p class="eyebrow">
+      {% if visitor_type == 'OUTSIDE' %}Outside visitor · Gate entry{% else %}Other mill visitor · Gate entry{% endif %}
+    </p>
+    <h1 class="page-title">{{ page_title }}</h1>
+    <p class="page-subtitle">
+      Capture the visitor's government identity document with the gate webcam, check the
+      extracted details against the document, then save the gate entry.
+    </p>
+  </div>
+  <div class="category-stamp {% if visitor_type == 'OUTSIDE' %}outside{% else %}mill{% endif %}" aria-hidden="true">
+    <span>Category</span>
+    <strong>{% if visitor_type == 'OUTSIDE' %}Outside{% else %}Other mill{% endif %}</strong>
+  </div>
+</section>
+
+<div class="entry-layout">
+  <form
+    class="entry-form"
+    method="post"
+    action="{% if visitor_type == 'OUTSIDE' %}{% url 'outside_entry' %}{% else %}{% url 'other_mill_entry' %}{% endif %}"
+    id="visitor-entry-form"
+    novalidate
+  >
+    {% csrf_token %}
+    <input type="hidden" name="form_token" value="{{ form_token }}">
+    {{ form.scan_job_id }}
+
+    {% if form.errors %}
+    <div class="form-nonfield-errors" role="alert">
+      <strong>Review the entry before saving.</strong>
+      <ul>
+        {% for error in form.non_field_errors %}<li>{{ error }}</li>{% endfor %}
+        {% for field in form %}
+          {% if field.errors %}
+            {% for error in field.errors %}<li>{{ field.label }}: {{ error }}</li>{% endfor %}
+          {% endif %}
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+
+    <section class="form-card" aria-labelledby="identity-heading">
+      <div class="form-card-head">
+        <h2 class="form-card-title" id="identity-heading"><b>01</b> Visitor identity</h2>
+        <span class="form-card-hint">From the scanned document</span>
+      </div>
+      <div class="form-card-body">
+        <div class="field-grid">
+          <div class="field-group full{% if form.visitor_name.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.visitor_name.id_for_label }}">
+              Full name <span class="req">*</span>
+            </label>
+            {{ form.visitor_name }}
+            {% for error in form.visitor_name.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+
+          <div class="field-group{% if form.id_type.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.id_type.id_for_label }}">
+              Identity document <span class="req">*</span>
+            </label>
+            {{ form.id_type }}
+            {% for error in form.id_type.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+
+          <div class="field-group{% if form.id_number.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.id_number.id_for_label }}">
+              ID number <span class="req">*</span>
+            </label>
+            {{ form.id_number }}
+            {% for error in form.id_number.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+
+          <div class="field-group{% if form.date_of_birth.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.date_of_birth.id_for_label }}">
+              Date of birth <span class="optional">If printed</span>
+            </label>
+            {{ form.date_of_birth }}
+            {% for error in form.date_of_birth.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+
+          <div class="field-group{% if form.gender.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.gender.id_for_label }}">
+              Gender <span class="optional">If printed</span>
+            </label>
+            {{ form.gender }}
+            {% for error in form.gender.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+
+          <div class="field-group full{% if form.address.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.address.id_for_label }}">
+              Address <span class="optional">If printed</span>
+            </label>
+            {{ form.address }}
+            {% for error in form.address.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="form-card" aria-labelledby="visit-heading">
+      <div class="form-card-head">
+        <h2 class="form-card-title" id="visit-heading"><b>02</b> Visit details</h2>
+        <span class="form-card-hint">Entered by the gate operator</span>
+      </div>
+      <div class="form-card-body">
+        <div class="field-grid">
+          {% if visitor_type == 'OTHER_MILL' %}
+          <div class="field-group full{% if form.mill_name.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.mill_name.id_for_label }}">
+              Arriving from mill <span class="req">*</span>
+            </label>
+            {{ form.mill_name }}
+            {% for error in form.mill_name.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+          {% endif %}
+
+          <div class="field-group{% if form.contact_number.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.contact_number.id_for_label }}">
+              Contact number <span class="req">*</span>
+            </label>
+            {{ form.contact_number }}
+            {% for error in form.contact_number.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+
+          <div class="field-group{% if form.person_to_meet.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.person_to_meet.id_for_label }}">
+              Person / department to meet <span class="req">*</span>
+            </label>
+            {{ form.person_to_meet }}
+            {% for error in form.person_to_meet.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+
+          <div class="field-group full{% if form.purpose_of_visit.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.purpose_of_visit.id_for_label }}">
+              Purpose of visit <span class="req">*</span>
+            </label>
+            {{ form.purpose_of_visit }}
+            {% for error in form.purpose_of_visit.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+
+          <div class="field-group{% if form.entry_date.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.entry_date.id_for_label }}">
+              Entry date <span class="req">*</span>
+            </label>
+            {{ form.entry_date }}
+            {% for error in form.entry_date.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+
+          <div class="field-group{% if form.entry_time.errors %} has-error{% endif %}">
+            <label class="field-label" for="{{ form.entry_time.id_for_label }}">
+              Entry time <span class="req">*</span>
+            </label>
+            {{ form.entry_time }}
+            {% for error in form.entry_time.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="verification-card{% if form.details_verified.errors %} has-error{% endif %}">
+      <input
+        type="checkbox"
+        name="details_verified"
+        id="id_details_verified"
+        value="on"
+        {% if form.details_verified.value %}checked{% endif %}
+        required
+      >
+      <label for="id_details_verified">
+        <strong>Operator verification</strong>
+        I have checked the visitor's name, ID number and personal details against the
+        physical identity document shown at the gate.
+        {% for error in form.details_verified.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
+      </label>
+    </div>
+
+    <div class="form-actions">
+      <button class="btn btn-primary" type="submit" id="save-entry">
+        <svg aria-hidden="true"><use href="#icon-shield"/></svg> Save gate entry
+      </button>
+      <a class="btn btn-ghost" href="{% url 'dashboard' %}">Cancel</a>
+      <span class="save-hint">Gate control remains manual</span>
+    </div>
+  </form>
+
+  {% include "visitors/_scan_station.html" %}
+</div>
+
+<dialog class="scan-dialog" id="scan-preview-dialog" aria-labelledby="scan-preview-title">
+  <div class="dialog-head">
+    <h2 id="scan-preview-title">Captured identity document</h2>
+    <button class="dialog-close" type="button" data-close-preview aria-label="Close preview">
+      <svg width="14" height="14" aria-hidden="true"><use href="#icon-close"/></svg>
+    </button>
+  </div>
+  <div class="dialog-body">
+    <img id="scan-preview-image" alt="Scanned identity document preview" src="">
+  </div>
+</dialog>

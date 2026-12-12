@@ -1,0 +1,169 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Gate log{% endblock %}
+{% block body_class %}dashboard-page{% endblock %}
+
+{% block content %}
+<section class="dashboard-hero">
+  <div>
+    <p class="eyebrow">Gate operations · {{ current_date|date:"l, d F Y" }}</p>
+    <h1 class="page-title">Gate <em>log</em></h1>
+    <p class="page-subtitle">One register for every visitor entering the mill premises. Outside and other mill visitors are recorded in their own entry forms and appear together below.</p>
+  </div>
+  <div class="hero-actions">
+    <a class="btn btn-primary" href="{% url 'outside_entry' %}">
+      <svg aria-hidden="true"><use href="#icon-outside"/></svg> Outside visitor
+    </a>
+    <a class="btn btn-outline" href="{% url 'other_mill_entry' %}">
+      <svg aria-hidden="true"><use href="#icon-mill"/></svg> Other mill visitor
+    </a>
+  </div>
+</section>
+
+<section class="stats-grid" aria-label="Visitor summary">
+  <article class="stat-card stat-total">
+    <div class="stat-head">
+      <span class="stat-label">Total visitors</span>
+      <span class="stat-index">01 / ALL</span>
+    </div>
+    <span class="stat-value">{{ counts.total }}</span>
+    <div class="stat-foot">
+      <svg class="tick" aria-hidden="true"><use href="#icon-document"/></svg>
+      All recorded gate entries
+    </div>
+  </article>
+
+  <article class="stat-card">
+    <div class="stat-head">
+      <span class="stat-label">Outside visitors</span>
+      <span class="stat-index">02 / OUT</span>
+    </div>
+    <span class="stat-value">{{ counts.outside }}</span>
+    <div class="stat-foot">
+      <svg class="tick" aria-hidden="true"><use href="#icon-outside"/></svg>
+      Visitors not from another mill
+    </div>
+  </article>
+
+  <article class="stat-card">
+    <div class="stat-head">
+      <span class="stat-label">Other mill visitors</span>
+      <span class="stat-index">03 / MILL</span>
+    </div>
+    <span class="stat-value">{{ counts.other_mill }}</span>
+    <div class="stat-foot">
+      <svg class="tick" aria-hidden="true"><use href="#icon-mill"/></svg>
+      Visitors arriving from other mills
+    </div>
+  </article>
+</section>
+
+<section class="records-panel" aria-labelledby="records-heading">
+  <div class="records-toolbar">
+    <h2 id="records-heading" class="sr-only">Visitor records</h2>
+    <nav class="filter-tabs" aria-label="Filter visitor records">
+      <a class="filter-tab {% if active_filter == 'ALL' %}is-active{% endif %}" href="?type=ALL">
+        All visitors <span>{{ counts.total }}</span>
+      </a>
+      <a class="filter-tab {% if active_filter == 'OUTSIDE' %}is-active{% endif %}" href="?type=OUTSIDE">
+        Outside <span>{{ counts.outside }}</span>
+      </a>
+      <a class="filter-tab {% if active_filter == 'OTHER_MILL' %}is-active{% endif %}" href="?type=OTHER_MILL">
+        Other mill <span>{{ counts.other_mill }}</span>
+      </a>
+    </nav>
+    <span class="record-count"><strong>{{ page_obj.paginator.count }}</strong> record{{ page_obj.paginator.count|pluralize }} in view</span>
+  </div>
+
+  {% if page_obj.object_list %}
+  <div class="table-wrap">
+    <table class="records-table">
+      <thead>
+        <tr>
+          <th scope="col">Entry ID</th>
+          <th scope="col">Visitor name</th>
+          <th scope="col">Visitor type</th>
+          <th scope="col">ID number</th>
+          <th scope="col">Contact</th>
+          <th scope="col">Purpose of visit</th>
+          <th scope="col">Entry date</th>
+          <th scope="col">Entry time</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for entry in page_obj %}
+        <tr>
+          <td class="cell-entry">{{ entry.entry_id }}</td>
+          <td>
+            <div class="cell-name">
+              <strong>{{ entry.visitor_name }}</strong>
+              <span>{{ entry.id_type_label }}</span>
+            </div>
+          </td>
+          <td>
+            {% if entry.visitor_type == 'OUTSIDE' %}
+            <span class="badge badge-outside">Outside</span>
+            {% else %}
+            <span class="badge badge-mill">Other mill</span>
+            {% endif %}
+          </td>
+          <td class="cell-id">{{ entry.masked_id_number|default:"—" }}</td>
+          <td class="cell-datetime">{{ entry.contact_number|default:"—" }}</td>
+          <td class="cell-purpose">{{ entry.purpose_of_visit|truncatechars:58 }}</td>
+          <td class="cell-datetime"><strong>{{ entry.entry_date|date:"d M Y" }}</strong></td>
+          <td class="cell-datetime"><strong>{{ entry.entry_time|time:"H:i" }}</strong></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if page_obj.paginator.num_pages > 1 %}
+  <div class="pagination-bar">
+    <span class="pagination-info">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }} · {{ page_obj.paginator.count }} total</span>
+    <div class="pagination-actions">
+      {% if page_obj.has_previous %}
+      <a class="page-link" href="?type={{ active_filter }}&page={{ page_obj.previous_page_number }}" aria-label="Previous page">←</a>
+      {% else %}
+      <span class="page-link is-disabled" aria-hidden="true">←</span>
+      {% endif %}
+      {% for number in page_obj.paginator.page_range %}
+        {% if number == page_obj.number %}
+        <span class="page-link is-current" aria-current="page">{{ number }}</span>
+        {% elif number >= page_obj.number|add:"-2" and number <= page_obj.number|add:"2" %}
+        <a class="page-link" href="?type={{ active_filter }}&page={{ number }}">{{ number }}</a>
+        {% endif %}
+      {% endfor %}
+      {% if page_obj.has_next %}
+      <a class="page-link" href="?type={{ active_filter }}&page={{ page_obj.next_page_number }}" aria-label="Next page">→</a>
+      {% else %}
+      <span class="page-link is-disabled" aria-hidden="true">→</span>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+
+  {% else %}
+  <div class="empty-state">
+    <div class="empty-illustration" aria-hidden="true">
+      <svg><use href="#icon-gate"/></svg>
+    </div>
+    <h2>No visitor records yet</h2>
+    <p>
+      {% if active_filter == 'OUTSIDE' %}
+      There are no outside visitor records in the register.
+      {% elif active_filter == 'OTHER_MILL' %}
+      There are no other mill visitor records in the register.
+      {% else %}
+      The gate register is empty. Start by recording a visitor and scanning their identity document.
+      {% endif %}
+    </p>
+    <div class="empty-actions">
+      <a class="btn btn-primary" href="{% url 'outside_entry' %}">Record outside visitor</a>
+      <a class="btn btn-outline" href="{% url 'other_mill_entry' %}">Record other mill visitor</a>
+    </div>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

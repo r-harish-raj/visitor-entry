@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Outside visitor entry{% endblock %}
+
+{% block content %}
+{% include "visitors/_entry_page.html" %}
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="{% static 'js/scan.js' %}?v=20261212-qr" defer></script>
+{% endblock %}

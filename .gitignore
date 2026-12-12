@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.venv/
+venv/
+
+# Local configuration and secrets (never commit these)
+.env
+instance/
+db.sqlite3
+db.sqlite3-*
+*.log
+
+# Generated artefacts
+staticfiles/
+media/
+*.bak

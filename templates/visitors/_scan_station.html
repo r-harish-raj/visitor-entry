@@ -1,0 +1,129 @@
+{% load static %}
+<aside
+  class="scan-station"
+  id="scan-station"
+  aria-labelledby="scan-station-title"
+  data-status-url="{% url 'scanner_status' %}"
+  data-ocr-url="{% url 'ocr_status' %}"
+  data-qr-url="{% url 'qr_scan' %}"
+  data-capture-url="{% url 'capture_scan' %}"
+  data-job-template="{% url 'scan_status' 'JOBID' %}"
+  data-cancel-template="{% url 'cancel_scan' 'JOBID' %}"
+>
+  <div class="scan-head">
+    <span class="scan-kicker" id="scan-station-title">
+      <i class="live-dot" id="live-dot" aria-hidden="true"></i> ID scan station
+    </span>
+    <span class="scanner-state" id="scanner-state" role="status">Camera Checking</span>
+  </div>
+
+  <div class="scanner-device">
+    <span class="scanner-icon" aria-hidden="true">
+      <svg><use href="#icon-scan"/></svg>
+    </span>
+    <div class="scanner-device-copy">
+      <strong id="scanner-name">Checking for camera</strong>
+      <span id="scanner-meta">Browser webcam · local capture</span>
+    </div>
+  </div>
+
+  <p class="scan-error" id="scan-error" role="alert" hidden></p>
+
+  <div class="scan-controls">
+    <label class="device-select-wrap" id="device-select-wrap" hidden>
+      <span>Camera device</span>
+      <select class="device-select" id="device-select"></select>
+    </label>
+
+    <button class="btn-refresh" type="button" id="scan-refresh">
+      <svg aria-hidden="true"><use href="#icon-refresh"/></svg>
+      <span>Check camera</span>
+    </button>
+
+    <button class="btn-scan" type="button" id="scan-start" disabled>
+      <svg aria-hidden="true"><use href="#icon-scan"/></svg> OCR Scan
+    </button>
+    <div class="scan-method-options">
+      <button class="btn-refresh" type="button" id="scan-qr">QR Scan</button>
+      <button class="btn-refresh" type="button" id="scan-combined" disabled>Combined Scan</button>
+    </div>
+    <button class="btn-cancel" type="button" id="scan-cancel" hidden>
+      Cancel scan
+    </button>
+  </div>
+
+  <div class="camera-stage" id="camera-stage" hidden>
+    <div class="camera-frame">
+      <video id="camera-video" autoplay playsinline muted></video>
+      <canvas id="camera-canvas" hidden></canvas>
+      <img id="camera-still" alt="Captured identity document preview" hidden>
+      <div class="camera-guide" aria-hidden="true"></div>
+      <div class="camera-qr-box" id="camera-qr-box" aria-hidden="true" hidden></div>
+    </div>
+    <div class="camera-actions">
+      <button class="btn-scan" type="button" id="camera-capture">
+        <svg aria-hidden="true"><use href="#icon-scan"/></svg> Capture ID
+      </button>
+      <button class="btn-refresh" type="button" id="camera-use" hidden>Use this photo</button>
+      <button class="btn-refresh" type="button" id="camera-retake" hidden>Retake</button>
+      <button class="btn-refresh" type="button" id="camera-qr-rescan" hidden>Rescan QR</button>
+      <button class="btn-cancel" type="button" id="camera-close">Close camera</button>
+    </div>
+    <p class="camera-hint" id="camera-hint">
+      Place the identity document flat inside the guide, fill most of the frame, and keep it
+      steady. Wait for Document Ready, and avoid glare and shadows.
+    </p>
+  </div>
+
+  <div class="scan-progress" id="scan-progress" aria-live="polite" hidden>
+    <div class="progress-rail"><span id="progress-bar"></span></div>
+    <p class="progress-message" id="progress-message">Preparing camera</p>
+    <ol class="scan-steps" id="scan-steps">
+      <li data-step="CONNECTING">Camera</li>
+      <li data-step="SCANNING">Capture</li>
+      <li data-step="FETCHING">Receive</li>
+      <li data-step="QR">QR</li>
+      <li data-step="PREPROCESSING">Enhance</li>
+      <li data-step="OCR">OCR</li>
+      <li data-step="EXTRACTING">Map</li>
+    </ol>
+  </div>
+
+  <div class="ocr-result" id="ocr-result" hidden>
+    <div class="ocr-result-head">
+      <span>Scan result</span>
+      <span class="ocr-status-chip" id="ocr-status-chip">Not read</span>
+    </div>
+
+    <div class="confidence-line" id="confidence-line">
+      <div class="confidence-track"><span id="confidence-fill"></span></div>
+      <span class="confidence-value" id="confidence-value">—</span>
+    </div>
+
+    <ul class="ocr-warnings" id="ocr-warnings"></ul>
+
+    <div class="ocr-actions">
+      <button type="button" id="ocr-apply">Apply to empty fields</button>
+      <button type="button" id="qr-rescan-result" hidden>Rescan QR</button>
+      <button type="button" id="ocr-preview" hidden>View scan</button>
+      <button type="button" id="ocr-clear">Remove scan</button>
+    </div>
+
+    <ul class="scan-conflicts" id="scan-conflicts" hidden></ul>
+
+    <details class="ocr-text" id="ocr-text-wrap" hidden>
+      <summary>Raw OCR text</summary>
+      <pre id="ocr-text"></pre>
+    </details>
+  </div>
+
+  <div class="scan-footnote">
+    Hold the identity document in front of the webcam and press
+    <strong>Scan ID</strong>. Nothing is saved until the operator verifies and submits the form.
+    The gate opens manually.
+    <span class="engine-line">
+      <i class="engine-dot" id="engine-dot" aria-hidden="true"></i>
+      <span id="engine-label">Checking OCR engine</span>
+    </span>
+  </div>
+</aside>
